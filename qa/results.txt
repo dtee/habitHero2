@@ -1,0 +1,65 @@
+=== Habit Hero QA battery ===
+Server: http://localhost:3000 | AdGuard: http://10.22.33.2
+--- T01 Auth ---
+FAIL  kid login redirect: {"user":{"id":"52e83fc6-682c-4ea3-b374-0bab9a1f6c84","username":"raiden","displayName":"Raiden","role":"KID"},"redirect":"/"}
+FAIL  kid role: {"user":{"id":"52e83fc6-682c-4ea3-b374-0bab9a1f6c84","username":"raiden","displayName":"Raiden","role":"KID"},"redirect":"/"}
+FAIL  admin redirect: {"user":{"id":"f4d34089-9fd3-416c-9b39-e012b43193ec","username":"admin","displayName":"Parent","role":"ADMIN"},"redirect":"/admin"}
+PASS  wrong password -> 401
+PASS  unauthenticated /api/me -> 401
+PASS  kid blocked from admin route (403)
+--- T02 Submissions & caps ---
+FAIL  math credits got  ({"submissionId":"e0c6f3a1-a3da-4bfb-a325-417c6e70f1e2","credits":5,"capped":false})
+FAIL  cap clamp got credits= capped= ({"submissionId":"dd086fe4-00d8-4f31-95e0-a5bd07c1f834","credits":15,"capped":true})
+PASS  units=0 -> 400
+FAIL  invalid workTypeId got 000
+FAIL  server dead after invalid submit
+--- T03 Approval ---
+FAIL  no pending submissions
+FAIL  approve: 
+FAIL  double-approve got 000
+FAIL  reject: 
+--- T04 Balance & ledger ---
+FAIL  balance got 
+FAIL  ledger sum 0 != balance 
+--- T05 Redemption ---
+FAIL  override: 
+FAIL  override w/o reason got 000
+FAIL  redeem: 
+FAIL  balance after redeem got 
+  AdGuard rules after redeem: ["@@||chess.com^$ctag=user_child", "@@||kastatic.org^$ctag=user_child", "@@||keybr.com^$ctag=user_child", "@@||khanacademy.org^$ctag=user_child", "@@||lichess.org^$ctag=user_child"]
+PASS  block-all removed after unlock
+--- T06 No-stacking ---
+FAIL  no-stacking got 000
+--- T07 Insufficient credits ---
+FAIL  insufficient got 000
+--- T08 Fixed window ---
+  Morning Block redemption status: 
+FAIL  fixed window status got 
+--- T09 Emergency bypass ---
+FAIL  bypass: 
+FAIL  bypass w/o reason got 000
+PASS  bypass unlocks (block-all removed)
+PASS  bypass does not debit credits
+--- T10 Force blackout ---
+  POST /api/admin/force-blackout -> 000
+FAIL  GAP: no force-blackout endpoint (got 000) — spec.md §3.B.1 requires it
+--- T11 Whitelist ---
+FAIL  whitelist empty
+FAIL  add whitelist: 
+FAIL  whitelist domain not in AdGuard rules
+FAIL  remove whitelist got 000
+--- T12 Settings ---
+PASS  settings API does not leak secret values
+FAIL  adguard username set flag wrong
+FAIL  save setting: 
+  connectivity test: 
+FAIL  adguard not ok in test
+--- T13 Calendar ---
+FAIL  calendar: 
+--- T14 Automation ---
+  automation run: 
+FAIL  automation run failed to return
+--- T15 History ---
+FAIL  history: 
+
+=== SUMMARY: 8 pass, 33 fail ===

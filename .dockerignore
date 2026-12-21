@@ -1,0 +1,15 @@
+node_modules
+**/node_modules
+server/dist
+web/dist
+web/node_modules
+server/node_modules
+.git
+.github
+*.log
+qa/
+.dsh-crew
+.env
+.env.*
+*.md
+!specs/*.md

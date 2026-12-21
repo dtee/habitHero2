@@ -1,0 +1,169 @@
+/**
+ * Thin API client — all fetch calls with JSON + credentials.
+ */
+const BASE = '';
+
+export async function api(path: string, options: RequestInit = {}) {
+  const res = await fetch(`${BASE}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers,
+    },
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error ?? `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function login(username: string, password: string) {
+  return api('/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function logout() {
+  return api('/auth/logout', { method: 'POST' });
+}
+
+export async function getMe() {
+  return api('/api/me');
+}
+
+export async function getPackages() {
+  return api('/api/packages');
+}
+
+export async function redeem(packageId: string) {
+  return api('/api/redemptions', {
+    method: 'POST',
+    body: JSON.stringify({ packageId }),
+  });
+}
+
+export async function submitWork(workTypeId: string, units: number, note?: string) {
+  return api('/api/submissions', {
+    method: 'POST',
+    body: JSON.stringify({ workTypeId, units, note }),
+  });
+}
+
+export async function runAutoCheck() {
+  return api('/api/automation/run', { method: 'POST' });
+}
+
+export async function getHistory() {
+  return api('/api/history');
+}
+
+// Admin
+export async function getSubmissions() {
+  return api('/api/admin/submissions');
+}
+
+export async function approveSubmission(id: string, creditsOverride?: number) {
+  return api(`/api/admin/submissions/${id}/approve`, {
+    method: 'POST',
+    body: JSON.stringify({ creditsOverride }),
+  });
+}
+
+export async function rejectSubmission(id: string, reason?: string) {
+  return api(`/api/admin/submissions/${id}/reject`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+}
+
+export async function getCalendar(date?: string) {
+  return api(`/api/admin/calendar${date ? `?date=${date}` : ''}`);
+}
+
+export async function createOverride(userId: string, delta: number, reason: string) {
+  return api('/api/admin/overrides', {
+    method: 'POST',
+    body: JSON.stringify({ userId, delta, reason }),
+  });
+}
+
+export async function createBypass(groupId: string, minutes: number, reason: string) {
+  return api('/api/admin/bypass', {
+    method: 'POST',
+    body: JSON.stringify({ groupId, minutes, reason }),
+  });
+}
+
+export async function getWhitelist() {
+  return api('/api/admin/whitelist');
+}
+
+export async function addWhitelist(groupId: string, domain: string, category?: string) {
+  return api('/api/admin/whitelist', {
+    method: 'POST',
+    body: JSON.stringify({ groupId, domain, category }),
+  });
+}
+
+export async function removeWhitelist(id: string) {
+  return api(`/api/admin/whitelist/${id}`, { method: 'DELETE' });
+}
+
+export async function getWorkTypes() {
+  return api('/api/admin/work-types');
+}
+
+export async function saveWorkType(data: Record<string, unknown>) {
+  return api('/api/admin/work-types', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function getPackagesAdmin() {
+  return api('/api/admin/packages');
+}
+
+export async function savePackage(data: Record<string, unknown>) {
+  return api('/api/admin/packages', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function getDevices() {
+  return api('/api/admin/devices');
+}
+
+export async function saveDevice(data: Record<string, unknown>) {
+  return api('/api/admin/devices', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function getAutomationRuns() {
+  return api('/api/admin/automation');
+}
+
+export async function getSettings() {
+  return api('/api/admin/settings');
+}
+
+export async function saveSetting(key: string, value: string, isSecret: boolean) {
+  return api('/api/admin/settings', {
+    method: 'POST',
+    body: JSON.stringify({ key, value, isSecret }),
+  });
+}
+
+export async function testConnections() {
+  return api('/api/admin/settings/test', { method: 'POST' });
+}
+
+export async function getNetworkStatus() {
+  return api('/api/admin/network-status');
+}

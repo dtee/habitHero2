@@ -1,0 +1,75 @@
+name: Build and Push Docker Image to GHCR
+
+on:
+  push:
+    branches:
+      - main # Trigger the workflow only on pushes to the main branch
+  release:
+    types:
+      - published # Trigger the workflow when a release is published
+  workflow_dispatch: # Allow manual triggering with inputs
+    inputs:
+      tag:
+        description: 'Docker image tag (default: latest)'
+        required: false
+        default: 'latest'
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Step 2: Log in to GitHub Container Registry
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Step 3: Extract version from package.json
+      - name: Extract version from package.json
+        id: version
+        run: |
+          VERSION=$(jq -r '.version' package.json)
+          echo "version=$VERSION" >> $GITHUB_ENV
+
+      # Step 4: Determine Docker tag
+      #   release        -> the release tag (e.g. v1.2.0)
+      #   manual input   -> the tag input (default latest)
+      #   push to main   -> the package.json version, also tagged latest
+      - name: Set Docker tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" == "release" ]; then
+            echo "tag=${{ github.event.release.tag_name }}" >> $GITHUB_ENV
+            echo "also_latest=true" >> $GITHUB_ENV
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> $GITHUB_ENV
+            echo "also_latest=false" >> $GITHUB_ENV
+          else
+            echo "tag=${{ env.version }}" >> $GITHUB_ENV
+            echo "also_latest=true" >> $GITHUB_ENV
+          fi
+
+      # Step 5: Build the Docker image
+      - name: Build Docker image
+        run: |
+          IMAGE=ghcr.io/${{ github.repository_owner }}/habit-hero
+          docker build -t ${IMAGE}:${{ env.tag }} .
+          if [ "${{ env.also_latest }}" == "true" ]; then
+            docker tag ${IMAGE}:${{ env.tag }} ${IMAGE}:latest
+          fi
+
+      # Step 6: Push Docker image to GHCR (version tag, plus latest when applicable)
+      - name: Push Docker image
+        run: |
+          IMAGE=ghcr.io/${{ github.repository_owner }}/habit-hero
+          docker push ${IMAGE}:${{ env.tag }}
+          if [ "${{ env.also_latest }}" == "true" ]; then
+            docker push ${IMAGE}:latest
+          fi

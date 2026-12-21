@@ -1,0 +1,541 @@
+/**
+ * All REST routes. Kid routes under /api, admin routes under /api/admin.
+ * Auth: session cookie; role middleware blocks KID from admin routes.
+ */
+import express from 'express';
+import { requireAuth, requireAdmin, verifyLogin } from '../services/auth.js';
+import { getBalance, getLifetime, appendLedger, computeCredits } from '../services/credit.js';
+import { query, one, many } from '../db/pool.js';
+import { AdGuardClient } from '../services/adguard.js';
+import { OpnsenseClient } from '../services/opnsense.js';
+import { getSettings, updateSetting } from '../services/settings.js';
+import { runAutoCheck } from '../crawlers/runner.js';
+import { syncEnforcement } from '../enforcement/sync.js';
+
+const router = express.Router();
+
+// ---------- Auth ----------
+router.post('/auth/login', async (req, res) => {
+  const { username, password } = req.body ?? {};
+  const user = await verifyLogin(username ?? '', password ?? '');
+  if (!user) return res.status(401).json({ error: 'invalid credentials' });
+  (req.session as any).user = user;
+  res.json({ user, redirect: user.role === 'ADMIN' ? '/admin' : '/' });
+});
+
+router.post('/auth/logout', (req, res) => {
+  (req.session as any).destroy();
+  res.json({ ok: true });
+});
+
+router.get('/auth/me', requireAuth, (req, res) => {
+  res.json({ user: (req.session as any).user });
+});
+
+// ---------- Kid: dashboard / earn-today strip ----------
+router.get('/api/me', requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const balance = await getBalance(user.id);
+  const lifetime = await getLifetime(user.id);
+
+  // Earn-today strip: per work type, units used today vs cap, remaining credits
+  const strip = await many<{ name: string; unit_label: string; credit_per_unit: number; daily_cap_units: string | null; used_today: string }>(
+    `SELECT wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units,
+            COALESCE(SUM(ws.units_claimed) FILTER (WHERE ws.status IN ('APPROVED','PENDING')), 0) AS used_today
+     FROM work_types wt
+     LEFT JOIN work_submissions ws
+       ON ws.work_type_id = wt.id
+      AND ws.user_id = $1
+      AND ws.submitted_at >= date_trunc('day', now() AT TIME ZONE (SELECT value FROM settings WHERE key = 'timezone'))
+     WHERE wt.is_active = true
+     GROUP BY wt.id, wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units
+     ORDER BY wt.credit_per_unit DESC`,
+    [user.id]
+  );
+
+  // Active pass (redemption) + bypass, for the internet-status banner
+  const pass = await one<{ starts_at: Date; ends_at: Date; package_name: string }>(
+    `SELECT r.starts_at, r.ends_at, ap.name AS package_name
+     FROM access_redemptions r
+     JOIN access_packages ap ON ap.id = r.package_id
+     WHERE r.user_id = $1 AND r.status IN ('SCHEDULED','ACTIVE') AND r.ends_at > now()
+     ORDER BY r.starts_at DESC LIMIT 1`,
+    [user.id]
+  );
+
+  const bypass = await one<{ ends_at: Date; reason: string }>(
+    `SELECT mb.ends_at, mb.reason
+     FROM manual_bypass mb
+     JOIN device_groups dg ON dg.id = mb.group_id
+     WHERE mb.status = 'ACTIVE' AND mb.ends_at > now()
+     ORDER BY mb.ends_at DESC LIMIT 1`,
+    []
+  );
+
+  res.json({
+    user,
+    balance,
+    lifetime,
+    earnToday: strip.map((s) => ({
+      name: s.name,
+      unitLabel: s.unit_label,
+      creditPerUnit: s.credit_per_unit,
+      cap: s.daily_cap_units ? Number(s.daily_cap_units) : null,
+      usedToday: Number(s.used_today),
+      remainingCredits: s.daily_cap_units
+        ? Math.round(Math.max(0, Number(s.daily_cap_units) - Number(s.used_today)) * s.credit_per_unit)
+        : null,
+    })),
+    activePass: pass
+      ? { packageName: pass.package_name, startsAt: pass.starts_at, endsAt: pass.ends_at }
+      : null,
+    activeBypass: bypass ? { endsAt: bypass.ends_at, reason: bypass.reason } : null,
+  });
+});
+
+// ---------- Kid: manual submission ----------
+router.post('/api/submissions', requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const { workTypeId, units, note } = req.body ?? {};
+  if (!workTypeId || !units || Number(units) <= 0) {
+    return res.status(400).json({ error: 'workTypeId and positive units required' });
+  }
+  const result = await computeCredits(workTypeId, user.id, Number(units));
+  const sub = await query<{ id: string }>(
+    `INSERT INTO work_submissions (user_id, work_type_id, units_claimed, credits_calculated, source, status, notes)
+     VALUES ($1, $2, $3, $4, 'MANUAL', 'PENDING', $5)
+     RETURNING id`,
+    [user.id, workTypeId, Number(units), result.credits, note ?? null]
+  );
+  res.json({ submissionId: sub.rows[0].id, credits: result.credits, capped: result.capped });
+});
+
+// ---------- Kid: auto-check trigger ----------
+router.post('/api/automation/run', requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const run = await runAutoCheck(user.id, 'KID_BUTTON');
+  res.json(run);
+});
+
+// ---------- Kid: history ----------
+router.get('/api/history', requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const submissions = await many(
+    `SELECT ws.*, wt.name AS work_type_name
+     FROM work_submissions ws
+     JOIN work_types wt ON wt.id = ws.work_type_id
+     WHERE ws.user_id = $1
+     ORDER BY ws.submitted_at DESC
+     LIMIT 50`,
+    [user.id]
+  );
+  const redemptions = await many(
+    `SELECT r.*, ap.name AS package_name
+     FROM access_redemptions r
+     JOIN access_packages ap ON ap.id = r.package_id
+     WHERE r.user_id = $1
+     ORDER BY r.created_at DESC
+     LIMIT 50`,
+    [user.id]
+  );
+  const ledger = await many(
+    `SELECT l.created_at, l.delta, l.reason, ap.name AS package_name
+     FROM credit_ledger l
+     LEFT JOIN access_redemptions ar ON ar.id = l.redemption_id
+     LEFT JOIN access_packages ap ON ap.id = ar.package_id
+     WHERE l.user_id = $1
+     ORDER BY l.created_at DESC
+     LIMIT 50`,
+    [user.id]
+  );
+  res.json({ submissions, redemptions, ledger });
+});
+
+// ---------- Kid: packages + redeem ----------
+router.get('/api/packages', requireAuth, async (req, res) => {
+  const packages = await many(
+    `SELECT id, name, credit_cost, duration_minutes, window_start, window_end
+     FROM access_packages WHERE is_active = true ORDER BY credit_cost`
+  );
+  const balance = await getBalance((req.session as any).user.id);
+  const activePass = await one(
+    `SELECT 1 FROM access_redemptions
+     WHERE user_id = $1 AND status IN ('SCHEDULED','ACTIVE') AND ends_at > now()`,
+    [(req.session as any).user.id]
+  );
+  const locked = !!activePass;
+  res.json({
+    packages: packages.map((p) => ({
+      ...p,
+      fitsBalance: Number(p.credit_cost) <= balance,
+    })),
+    balance,
+    lockedByActivePass: locked,
+  });
+});
+
+router.post('/api/redemptions', requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const { packageId } = req.body ?? {};
+  const pkg = await one<{ id: string; name: string; credit_cost: number; duration_minutes: number | null; window_start: string | null; window_end: string | null }>(
+    `SELECT id, name, credit_cost, duration_minutes, window_start, window_end
+     FROM access_packages WHERE id = $1 AND is_active = true`,
+    [packageId]
+  );
+  if (!pkg) return res.status(404).json({ error: 'package not found' });
+
+  // No stacking: block if a pass is already SCHEDULED/ACTIVE
+  const active = await one(
+    `SELECT 1 FROM access_redemptions
+     WHERE user_id = $1 AND status IN ('SCHEDULED','ACTIVE') AND ends_at > now()`,
+    [user.id]
+  );
+  if (active) return res.status(409).json({ error: 'internet unlock already in progress' });
+
+  // Balance check (debt rule: negative balance blocks redemption until repaid)
+  const balance = await getBalance(user.id);
+  if (balance < pkg.credit_cost) {
+    return res.status(400).json({ error: 'not enough credits', balance, needed: pkg.credit_cost });
+  }
+
+  // Device group: kid's group (first active group in MVP)
+  const group = await one<{ id: string }>(
+    `SELECT dg.id FROM device_groups dg
+     JOIN devices d ON d.group_id = dg.id
+     WHERE d.is_active = true LIMIT 1`
+  );
+  if (!group) return res.status(500).json({ error: 'no device group configured' });
+
+  // Compute window
+  const tz = (await getSettings()).timezone;
+  let startsAt: Date, endsAt: Date;
+  if (pkg.duration_minutes) {
+    // Flexible: starts now
+    startsAt = new Date();
+    endsAt = new Date(startsAt.getTime() + pkg.duration_minutes * 60_000);
+  } else {
+    // Fixed block: starts at window_start today (or tomorrow if past)
+    const nowLocal = new Date().toLocaleString('en-US', { timeZone: tz });
+    const nowHourMin = nowLocal.split(' ')[1].split(':').slice(0, 2).join(':');
+    const [wsH, wsM] = pkg.window_start!.split(':').map(Number);
+    const windowMinutes = wsH * 60 + wsM;
+    const [nowH, nowM] = nowHourMin.split(':').map(Number);
+    const nowMinutes = nowH * 60 + nowM;
+    const todayOrTomorrow = nowMinutes > windowMinutes ? 1 : 0;
+    startsAt = new Date(new Date().setDate(new Date().getDate() + todayOrTomorrow));
+    startsAt.setHours(wsH, wsM, 0, 0);
+    const [weH, weM] = pkg.window_end!.split(':').map(Number);
+    endsAt = new Date(startsAt);
+    endsAt.setHours(weH, weM, 0, 0);
+  }
+
+  const redemption = await query<{ id: string }>(
+    `INSERT INTO access_redemptions (user_id, group_id, package_id, credits_spent, starts_at, ends_at, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     RETURNING id`,
+    [user.id, group.id, pkg.id, pkg.credit_cost, startsAt, endsAt, startsAt <= new Date() ? 'ACTIVE' : 'SCHEDULED']
+  );
+
+  // Ledger debit (append-only)
+  await appendLedger({
+    userId: user.id,
+    delta: -pkg.credit_cost,
+    reason: `Redeemed ${pkg.name}`,
+    redemptionId: redemption.rows[0].id,
+    createdBy: user.id,
+  });
+
+  // Push enforcement immediately
+  await syncEnforcement();
+
+  res.json({
+    redemptionId: redemption.rows[0].id,
+    packageName: pkg.name,
+    startsAt,
+    endsAt,
+    creditsSpent: pkg.credit_cost,
+    balanceAfter: balance - pkg.credit_cost,
+  });
+});
+
+// ---------- Admin: approval queue ----------
+router.get('/api/admin/submissions', requireAdmin, async (req, res) => {
+  const subs = await many(
+    `SELECT ws.*, wt.name AS work_type_name, u.display_name AS user_name
+     FROM work_submissions ws
+     JOIN work_types wt ON wt.id = ws.work_type_id
+     JOIN users u ON u.id = ws.user_id
+     WHERE ws.status = 'PENDING'
+     ORDER BY ws.submitted_at`
+  );
+  res.json({ submissions: subs });
+});
+
+router.post('/api/admin/submissions/:id/approve', requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id } = req.params;
+  const { creditsOverride } = req.body ?? {};
+  const sub = await one<{ id: string; user_id: string; work_type_id: string; credits_calculated: number; units_claimed: string }>(
+    `SELECT id, user_id, work_type_id, credits_calculated, units_claimed FROM work_submissions WHERE id = $1 AND status = 'PENDING'`,
+    [id]
+  );
+  if (!sub) return res.status(404).json({ error: 'submission not found or not pending' });
+
+  const credits = creditsOverride ?? sub.credits_calculated;
+  await query(
+    `UPDATE work_submissions SET status = 'APPROVED', reviewed_by = $1, reviewed_at = now(),
+     credits_calculated = $2, review_note = $3 WHERE id = $4`,
+    [admin.id, credits, creditsOverride ? 'credit overridden by admin' : null, id]
+  );
+  await appendLedger({
+    userId: sub.user_id,
+    delta: credits,
+    reason: `Approved submission ${id}`,
+    submissionId: id,
+    createdBy: admin.id,
+  });
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'SUBMISSION_APPROVED', $2, $3)`,
+    [admin.id, id, JSON.stringify({ credits })]
+  );
+  res.json({ ok: true, credits });
+});
+
+router.post('/api/admin/submissions/:id/reject', requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id } = req.params;
+  const { reason } = req.body ?? {};
+  const sub = await one<{ id: string }>(
+    `SELECT id FROM work_submissions WHERE id = $1 AND status = 'PENDING'`,
+    [id]
+  );
+  if (!sub) return res.status(404).json({ error: 'submission not found or not pending' });
+  await query(
+    `UPDATE work_submissions SET status = 'REJECTED', reviewed_by = $1, reviewed_at = now(), review_note = $2 WHERE id = $3`,
+    [admin.id, reason ?? null, id]
+  );
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'SUBMISSION_REJECTED', $2, $3)`,
+    [admin.id, id, JSON.stringify({ reason })]
+  );
+  res.json({ ok: true });
+});
+
+// ---------- Admin: calendar (day-over-day) ----------
+router.get('/api/admin/calendar', requireAdmin, async (req, res) => {
+  const date = (req.query.date as string) ?? new Date().toISOString().slice(0, 10);
+  const dayCredits = await many(
+    `SELECT wt.name AS work_type, SUM(l.delta) AS credits, COUNT(*) AS entries
+     FROM credit_ledger l
+     JOIN work_submissions ws ON ws.id = l.submission_id
+     JOIN work_types wt ON wt.id = ws.work_type_id
+     WHERE l.created_at::date = $1 AND l.delta > 0
+     GROUP BY wt.name ORDER BY credits DESC`,
+    [date]
+  );
+  const daySubmissions = await many(
+    `SELECT ws.status, COUNT(*) AS count, SUM(ws.credits_calculated) AS credits
+     FROM work_submissions ws WHERE ws.submitted_at::date = $1
+     GROUP BY ws.status`,
+    [date]
+  );
+  const dayRedemptions = await many(
+    `SELECT ap.name AS package, r.status, r.starts_at, r.ends_at, r.credits_spent
+     FROM access_redemptions r JOIN access_packages ap ON ap.id = r.package_id
+     WHERE r.created_at::date = $1`,
+    [date]
+  );
+  const dayBypasses = await many(
+    `SELECT mb.reason, mb.starts_at, mb.ends_at, u.display_name AS requested_by
+     FROM manual_bypass mb JOIN users u ON u.id = mb.requested_by
+     WHERE mb.created_at::date = $1`,
+    [date]
+  );
+  res.json({ date, credits: dayCredits, submissions: daySubmissions, redemptions: dayRedemptions, bypasses: dayBypasses });
+});
+
+// ---------- Admin: overrides (bonus/deduct) ----------
+router.post('/api/admin/overrides', requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { userId, delta, reason } = req.body ?? {};
+  if (!userId || !delta || !reason) return res.status(400).json({ error: 'userId, delta, and reason required' });
+  await appendLedger({ userId, delta: Number(delta), reason, createdBy: admin.id });
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'CREDIT_OVERRIDDEN', $2, $3)`,
+    [admin.id, userId, JSON.stringify({ delta, reason })]
+  );
+  res.json({ ok: true });
+});
+
+// ---------- Admin: emergency bypass ----------
+router.post('/api/admin/bypass', requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { groupId, minutes, reason } = req.body ?? {};
+  if (!groupId || !minutes || !reason) return res.status(400).json({ error: 'groupId, minutes, and reason required' });
+  const group = await one<{ id: string }>(`SELECT id FROM device_groups WHERE id = $1`, [groupId]);
+  if (!group) return res.status(404).json({ error: 'group not found' });
+  const endsAt = new Date(Date.now() + Number(minutes) * 60_000);
+  const bypass = await query<{ id: string }>(
+    `INSERT INTO manual_bypass (group_id, requested_by, reason, starts_at, ends_at, status)
+     VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
+    [group.id, admin.id, reason, endsAt]
+  );
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'BYPASS_CREATED', $2, $3)`,
+    [admin.id, bypass.rows[0].id, JSON.stringify({ minutes, reason })]
+  );
+  await syncEnforcement();
+  res.json({ ok: true, bypassId: bypass.rows[0].id, endsAt });
+});
+
+// ---------- Admin: whitelist / work types / packages / devices CRUD ----------
+router.get('/api/admin/whitelist', requireAdmin, async (_req, res) => {
+  const rows = await many(`SELECT * FROM whitelist_domains ORDER BY category, domain`);
+  res.json({ whitelist: rows });
+});
+
+router.post('/api/admin/whitelist', requireAdmin, async (req, res) => {
+  const { groupId, domain, category, notes } = req.body ?? {};
+  if (!groupId || !domain) return res.status(400).json({ error: 'groupId and domain required' });
+  await query(
+    `INSERT INTO whitelist_domains (group_id, domain, category, notes)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (group_id, domain) DO UPDATE SET category = EXCLUDED.category, notes = EXCLUDED.notes`,
+    [groupId, domain, category ?? 'Education', notes ?? null]
+  );
+  await syncEnforcement();
+  res.json({ ok: true });
+});
+
+router.delete('/api/admin/whitelist/:id', requireAdmin, async (req, res) => {
+  await query(`DELETE FROM whitelist_domains WHERE id = $1`, [req.params.id]);
+  await syncEnforcement();
+  res.json({ ok: true });
+});
+
+router.get('/api/admin/work-types', requireAdmin, async (_req, res) => {
+  const rows = await many(`SELECT * FROM work_types ORDER BY name`);
+  res.json({ workTypes: rows });
+});
+
+router.post('/api/admin/work-types', requireAdmin, async (req, res) => {
+  const { name, unitLabel, creditPerUnit, dailyCapUnits, verificationMode, automationKey, autoApprove } = req.body ?? {};
+  if (!name || !unitLabel || !creditPerUnit || !verificationMode) {
+    return res.status(400).json({ error: 'name, unitLabel, creditPerUnit, verificationMode required' });
+  }
+  await query(
+    `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units, verification_mode, automation_key, auto_approve)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (name) DO UPDATE SET
+       credit_per_unit = EXCLUDED.credit_per_unit,
+       daily_cap_units = EXCLUDED.daily_cap_units,
+       auto_approve = EXCLUDED.auto_approve`,
+    [name, unitLabel, Number(creditPerUnit), dailyCapUnits ? Number(dailyCapUnits) : null, verificationMode, automationKey ?? null, autoApprove ?? false]
+  );
+  res.json({ ok: true });
+});
+
+router.get('/api/admin/packages', requireAdmin, async (_req, res) => {
+  const rows = await many(`SELECT * FROM access_packages ORDER BY credit_cost`);
+  res.json({ packages: rows });
+});
+
+router.post('/api/admin/packages', requireAdmin, async (req, res) => {
+  const { name, creditCost, durationMinutes, windowStart, windowEnd } = req.body ?? {};
+  if (!name || !creditCost) return res.status(400).json({ error: 'name and creditCost required' });
+  await query(
+    `INSERT INTO access_packages (name, credit_cost, duration_minutes, window_start, window_end)
+     VALUES ($1, $2, $3, $4::time, $5::time)
+     ON CONFLICT (name) DO UPDATE SET
+       credit_cost = EXCLUDED.credit_cost,
+       duration_minutes = EXCLUDED.duration_minutes,
+       window_start = EXCLUDED.window_start,
+       window_end = EXCLUDED.window_end`,
+    [name, Number(creditCost), durationMinutes ? Number(durationMinutes) : null, windowStart ?? null, windowEnd ?? null]
+  );
+  res.json({ ok: true });
+});
+
+router.get('/api/admin/devices', requireAdmin, async (_req, res) => {
+  const rows = await many(
+    `SELECT d.*, dg.name AS group_name FROM devices d JOIN device_groups dg ON dg.id = d.group_id ORDER BY dg.name, d.name`
+  );
+  res.json({ devices: rows });
+});
+
+router.post('/api/admin/devices', requireAdmin, async (req, res) => {
+  const { groupId, name, mac, ip, adguardClientId } = req.body ?? {};
+  if (!groupId || !name) return res.status(400).json({ error: 'groupId and name required' });
+  await query(
+    `INSERT INTO devices (group_id, name, mac_address, ip_address, adguard_client_id)
+     VALUES ($1, $2, $3, $4::inet, $5)`,
+    [groupId, name, mac ?? null, ip ?? null, adguardClientId ?? null]
+  );
+  res.json({ ok: true });
+});
+
+// ---------- Admin: automation logs ----------
+router.get('/api/admin/automation', requireAdmin, async (_req, res) => {
+  const runs = await many(
+    `SELECT * FROM automation_runs ORDER BY started_at DESC LIMIT 30`
+  );
+  res.json({ runs });
+});
+
+// ---------- Admin: settings + connectivity test ----------
+router.get('/api/admin/settings', requireAdmin, async (_req, res) => {
+  const s = await getSettings();
+  // Never expose secret values — only whether they are set
+  res.json({
+    adguardUrl: s.adguardUrl,
+    adguardUsernameSet: !!s.adguardUsername,
+    adguardPasswordSet: !!s.adguardPassword,
+    opnsenseUrl: s.opnsenseUrl,
+    opnsenseUsernameSet: !!s.opnsenseUsername,
+    opnsensePasswordSet: !!s.opnsensePassword,
+    timezone: s.timezone,
+    keybrProfileUrl: s.keybrProfileUrl,
+    browserlessUrl: s.browserlessUrl,
+  });
+});
+
+router.post('/api/admin/settings', requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { key, value, isSecret } = req.body ?? {};
+  if (!key || value === undefined) return res.status(400).json({ error: 'key and value required' });
+  await updateSetting(key, String(value), isSecret ?? false, admin.id);
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'SETTINGS_UPDATED', $2)`,
+    [admin.id, key]
+  );
+  res.json({ ok: true });
+});
+
+router.post('/api/admin/settings/test', requireAdmin, async (_req, res) => {
+  const adguard = new AdGuardClient();
+  const opnsense = new OpnsenseClient();
+  const [adguardOk, opnsenseOk] = await Promise.all([adguard.ping(), opnsense.ping()]);
+  res.json({ adguardOk, opnsenseOk });
+});
+
+// ---------- Admin: network status ----------
+router.get('/api/admin/network-status', requireAdmin, async (_req, res) => {
+  const adguard = new AdGuardClient();
+  const opnsense = new OpnsenseClient();
+  const [adguardOk, opnsenseOk] = await Promise.all([adguard.ping(), opnsense.ping()]);
+  const activeRedemptions = await many(
+    `SELECT r.*, ap.name AS package_name, u.display_name AS user_name
+     FROM access_redemptions r
+     JOIN access_packages ap ON ap.id = r.package_id
+     JOIN users u ON u.id = r.user_id
+     WHERE r.status IN ('SCHEDULED','ACTIVE') AND r.ends_at > now()`
+  );
+  const activeBypasses = await many(
+    `SELECT mb.*, u.display_name AS requested_by
+     FROM manual_bypass mb JOIN users u ON u.id = mb.requested_by
+     WHERE mb.status = 'ACTIVE' AND mb.ends_at > now()`
+  );
+  res.json({ adguardOk, opnsenseOk, activeRedemptions, activeBypasses });
+});
+
+export default router;

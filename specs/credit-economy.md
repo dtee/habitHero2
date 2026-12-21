@@ -1,0 +1,45 @@
+# Habit Hero — Credit Economy v1 (PM Defaults)
+
+Seed targets: `work_types`, `access_packages`, ledger rules. All values are admin-tweakable defaults. Household timezone is configurable; fixed blocks are DST-safe.
+
+## 1. Base Unit & Exchange Rate
+- **1 credit = 1 minute of internet access.** No conversion math for a 10-year-old: "credits are minutes."
+- Fixed scheduled blocks sell at a small bulk discount vs. flexible chunks (see §3).
+
+## 2. Work → Credit Table (daily earning ceiling ≈ 112 credits ≈ 1.9 h)
+
+| Work Type | Verification | Rate (credit_per_unit) | Daily Cap (daily_cap_units) | Max Credits/Day |
+|---|---|---|---|---|
+| Khan Academy — Fractions & Decimals | AUTO | 2 credits / completed exercise | 8 exercises | 16 |
+| Khan Academy — Multiplication & Division | AUTO | 2 credits / completed exercise | 8 exercises | 16 |
+| Khan Academy — Word Problems (mixed) | AUTO | 2 credits / completed exercise | 4 exercises | 8 |
+| Keybr | AUTO | 1 credit / minute practiced | 30 minutes | 30 |
+| Chess (Lichess/Chess.com) | MANUAL | 1 credit / 5 minutes | 60 minutes | 12 |
+| Math Problems | MANUAL | 1 credit / correct problem | 20 problems | 20 |
+| Bonus: Tidy Room / Help Chore | MANUAL | 10 credits / task | 2 tasks | 20 |
+
+## 3. Redemption Menu
+
+| Package | Type | Window | Minutes | Credit Cost |
+|---|---|---|---|---|
+| Morning Block | Fixed | 09:00–11:00 | 120 | 90 |
+| Afternoon Block | Fixed | 13:00–15:30 | 150 | 120 |
+| Evening Block | Fixed | 19:00–21:00 | 120 | 90 |
+| Quick 30 | Flexible | Anytime, 30 min | 30 | 30 |
+| Chunk 60 | Flexible | Anytime, 60 min | 60 | 55 |
+
+## 4. Edge-Case Rules
+- **Rollover:** Unused credits carry over indefinitely — no decay, no daily reset, so weekend plans can be saved up for.
+- **Debt:** Redemption is blocked unless balance ≥ cost; admin deductions may push the balance negative, which blocks redemptions until repaid (ledger stays auditable, no silent debt forgiveness).
+- **Double-counting:** Each auto-check awards only work with evidence timestamped after the last successful sync watermark (`evidence_json` + day watermark in `work_submissions`), so re-clicking Check My Work never re-awards the same minutes.
+- **Stacking & mid-block expiry:** No stacking — redemption is blocked while a pass is SCHEDULED or ACTIVE (kid sees remaining time; admin can revoke to clear); fixed blocks always end at `window_end` and unused minutes are never refunded or carried.
+- **Admin overrides:** Manual bonuses/deductions post instantly to `credit_ledger` with a mandatory reason and never expire; the separate Manual Bypass override auto-expires and never touches the ledger or credit state.
+
+## 5. Rationale (one line each)
+1. **Credits = minutes:** a kid can price rewards mentally with zero arithmetic, and every cost stays tweakable by editing one integer.
+2. **Khan at 2/exercise, capped:** rewards real completed work (not passive video-watching) while the cap stops grind-farming.
+3. **Chess lowest rate, math per-problem:** chess is fun so it earns less per minute (anti-farming), while math rewards discrete correct answers a parent can spot-check.
+4. **Bulk discount on fixed blocks:** scheduled blocks match household routines and make saving up worthwhile, while flexible chunks stay slightly pricier per minute.
+5. **Indefinite rollover:** one of the few "save" mechanics kids actually use; no streaks/taxes needed for fairness.
+6. **No stacking:** one active pass keeps enforcement state simple and prevents double-earning windows.
+7. **Debt via admin deduction:** gives parents a correction lever without letting the kid go into automatic debt.

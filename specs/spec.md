@@ -1,0 +1,205 @@
+Habit Hero — Product & Technical Specification (v1.0)
+
+Habit Hero is a self-hosted, credit-based parental control and reward platform backed by PostgreSQL, integrated with AdGuard Home (10.22.33.2) and OPNsense (10.22.33.1). It translates Raiden’s daily productive habits (Khan Academy, Keybr, chess, math) into credits that can be redeemed for time-boxed internet access, while keeping a configurable whitelist of educational sites accessible during blackouts.
+
+1. Architecture & Network Enforcement Model
+
+Rather than replacing OPNsense or AdGuard Home, Habit Hero acts as the orchestration layer and state machine above them.
+
+Layer	Responsibility
+Habit Hero Web App & API	Authentication, credit ledger, task catalog, approval workflow, automated scraper/checker runner, and redemption scheduler.
+PostgreSQL	Single source of truth for users, devices, credit mappings, ledger transactions, active passes/windows, whitelist domains, and audit logs.
+AdGuard Home (10.22.33.2)	DNS-level policy enforcement — manages client/device groups, blocks general internet domains during blackouts, and applies the allowed whitelist (Khan Academy, Lichess, Chess.com, Keybr).
+OPNsense (10.22.33.1)	L3/L4 enforcement & NAT — redirects client DNS (port 53) to AdGuard Home, blocks DoT/QUIC bypasses (TCP 853, UDP 443), and manages scoped firewall aliases (e.g., hard kill-switches or temporary manual bypasses).
+
+Fail-Safe & State Separation
+
+⚬ Separate State Machines: Keep scheduled/earned internet access (Habit Hero passes) separate from emergency/manual admin bypasses and AdGuard health-check failover so an automated expiration never accidentally wipes out an admin override.
+⚬ Outage Protection: Run a lightweight health-check watcher outside AdGuard (e.g., on Proxmox) to handle NAT failover if AdGuard goes down, preventing household-wide internet outages.
+
+2. Database Schema (PostgreSQL)
+
+A clean relational schema using an immutable credit ledger so balances can always be audited and never drift.
+
+-- 1. Users & Auth
+CREATE TABLE users (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    username TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'KID')),
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- 2. Managed Device Groups (synced with AdGuard Home / OPNsense)
+CREATE TABLE device_groups (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,                     -- e.g., "Raiden Primary Devices"
+    adguard_tag TEXT,                       -- e.g., "device_raiden"
+    opnsense_alias TEXT,                    -- optional scoped firewall alias
+    is_blocked BOOLEAN NOT NULL DEFAULT true,
+    updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE devices (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    group_id UUID REFERENCES device_groups(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,                     -- e.g., "Raiden iPad"
+    mac_address TEXT,                       -- nullable if relying on static IP/tag
+    ip_address INET,
+    adguard_client_id TEXT,
+    is_active BOOLEAN NOT NULL DEFAULT true
+);
+
+-- 3. Whitelisted Domains (accessible during blackout)
+CREATE TABLE whitelist_domains (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    group_id UUID REFERENCES device_groups(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL,                   -- e.g., "khanacademy.org", "keybr.com"
+    category TEXT DEFAULT 'Education',      -- Education, Chess, Utility
+    is_enabled BOOLEAN NOT NULL DEFAULT true,
+    notes TEXT,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- 4. Work Definitions & Credit Mapping
+CREATE TABLE work_types (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,                     -- e.g., "Khan Academy Math"
+    description TEXT,
+    unit_label TEXT NOT NULL,               -- e.g., "15 min", "1 lesson", "10 puzzles"
+    credit_per_unit INTEGER NOT NULL,       -- e.g., 20 credits
+    daily_cap_units INTEGER,                -- optional anti-farming cap
+    verification_mode TEXT NOT NULL CHECK (verification_mode IN ('MANUAL', 'AUTO', 'HYBRID')),
+    automation_key TEXT,                    -- e.g., "keybr", "khan_academy"
+    is_active BOOLEAN NOT NULL DEFAULT true
+);
+
+-- 5. Work Submissions (Manual & Automated)
+CREATE TABLE work_submissions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES users(id),
+    work_type_id UUID REFERENCES work_types(id),
+    units_claimed NUMERIC(6,2) NOT NULL,
+    credits_calculated INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('MANUAL', 'AUTO_SCRIPT')),
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+    evidence_json JSONB,                    -- e.g., {"keybr_minutes": 18, "wpm": 42}
+    notes TEXT,
+    submitted_at TIMESTAMPTZ DEFAULT now(),
+    reviewed_by UUID REFERENCES users(id),
+    reviewed_at TIMESTAMPTZ
+);
+
+-- 6. Immutable Credit Ledger
+CREATE TABLE credit_ledger (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES users(id),
+    delta INTEGER NOT NULL,                 -- positive for earned, negative for spent
+    reason TEXT NOT NULL,
+    submission_id UUID REFERENCES work_submissions(id),
+    redemption_id UUID,                     -- FK to access_redemptions
+    created_by UUID REFERENCES users(id),
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- 7. Redemption Catalog & Active Access Windows
+CREATE TABLE access_packages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,                     -- e.g., "Morning Block", "Afternoon Block", "1 Hour Anytime"
+    credit_cost INTEGER NOT NULL,
+    duration_minutes INTEGER,               -- null if fixed time block
+    window_start TIME,                      -- e.g., 15:00
+    window_end TIME,                        -- e.g., 18:00
+    is_active BOOLEAN NOT NULL DEFAULT true
+);
+
+CREATE TABLE access_redemptions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES users(id),
+    group_id UUID REFERENCES device_groups(id),
+    package_id UUID REFERENCES access_packages(id),
+    credits_spent INTEGER NOT NULL,
+    starts_at TIMESTAMPTZ NOT NULL,
+    ends_at TIMESTAMPTZ NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('SCHEDULED', 'ACTIVE', 'EXPIRED', 'REVOKED')),
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+
+3. UI & UX Design Specification
+
+A. User Flow — Raiden (Kid Portal)
+
+Designed to feel motivating, clear, and game-like—no clutter or admin jargon.
+
+1. Dashboard (/)
+  ⚬ Credit Hero Card: Large current balance (Available Credits), Lifetime Credits Earned, and a simple progress bar toward his favorite redemption package (e.g., Afternoon Block).
+  ⚬ Internet Status Banner: Shows either Blackout Mode (Study Sites Open) or Internet Unlocked — 42 min remaining with a live countdown.
+  ⚬ Quick Actions: Check My Work (Auto), Submit Work Manually, Redeem Credits.
+2. Earn Credits (/earn)
+  ⚬ Best Value Leaderboard / Catalog: Sorted by credits earned per unit/time so Raiden can immediately see which work earns the most credit (with a subtle "Top Earner" badge).
+  ⚬ Manual Submission Form: Select work type, enter units/minutes completed, add optional note (e.g., "Finished 2 lessons on fractions"), and submit for admin approval.
+  ⚬ Auto-Verify Trigger: One-click button (Sync Khan Academy & Keybr) that kicks off the automated checker script, shows a live spinner/status (Checking Keybr... Checking Khan Academy...), and displays the newly created submission(s) and credits earned.
+3. Redeem Store (/store)
+  ⚬ Cards for time blocks (Morning Block, Afternoon Block, Evening Block) and flexible durations (30 min, 1 hour).
+  ⚬ Shows exact credit cost, whether it fits his current balance, and the exact unlock/re-lock times before confirmation.
+4. History (/history)
+  ⚬ Simple timeline of earned credits (Approved / Pending / Rejected badges), automated verification proofs, and past redemptions.
+
+B. Admin Flow (Parent Console)
+
+Built for fast approvals and safe network control.
+
+1. Overview & Approval Queue (/admin)
+  ⚬ Pending Approvals: Table/cards of Raiden’s manual (and any flagged auto) submissions with one-click Approve, Edit Credit & Approve, or Reject (with optional reason).
+  ⚬ Live Network Status: Current state of AdGuard Home sync, OPNsense API connectivity, and active unlock timers.
+  ⚬ Quick Override: Buttons to Grant 15m Bonus, Force Blackout Now, or Manual Bypass (1 hr) with automatic expiration.
+2. Device Groups & Enforcement (/admin/devices)
+  ⚬ Create/edit device groups (e.g., Raiden Devices).
+  ⚬ Assign devices (name, IP, MAC, AdGuard client ID) to a group.
+  ⚬ Toggle block state manually and view last successful sync timestamp with AdGuard Home / OPNsense.
+3. Blackout Whitelist Manager (/admin/whitelist)
+  ⚬ Manage domains that stay accessible during blackout (pre-seeded with khanacademy.org, lichess.org, chess.com, keybr.com).
+  ⚬ Group by category (Education, Chess, Typing), add/remove/toggle individual domains, and include a Sync to AdGuard Now button that pushes the exact rule set (@@||domain^$client=...) to AdGuard Home.
+4. Work & Credit Rules (/admin/rules)
+  ⚬ CRUD interface for work_types (name, unit label, credit value, daily cap, verification mode: Manual, Auto, or Hybrid).
+  ⚬ CRUD interface for access_packages (Morning / Afternoon / Evening windows, durations, credit costs).
+  ⚬ Direct Manual Credit Adjustment tool (bonus or deduction with mandatory reason written to credit_ledger).
+5. Automation Logs (/admin/automation)
+  ⚬ History of every automated script run (triggered by Raiden or scheduled), stdout/summary JSON, credits calculated, and any auth/cookie expiration alerts for Khan Academy or Keybr.
+
+4. Automated Verification Flow (Keybr & Khan Academy)
+
+1. Trigger: Raiden clicks Check My Work (Auto) in the UI -> POST /api/automation/run with { providers: ["keybr", "khan_academy"] }.
+2. Job Execution: Backend creates a run record and dispatches a lightweight worker script (Python/Playwright or API client depending on provider) inside a container.
+3. Provider Checks & Deduplication:
+  ⚬ Keybr: Checks today's logged practice time/lessons since last_synced_at.
+  ⚬ Khan Academy: Checks today's completed minutes/exercises/skills.
+  ⚬ Idempotency: Compares against evidence_json / day watermark in PostgreSQL so clicking the button twice never double-awards credits for the same work.
+4. Entry Creation:
+  ⚬ Calculates credits using the active work_types mapping.
+  ⚬ Inserts a work_submissions row with source = 'AUTO_SCRIPT'.
+  ⚬ Depending on admin config per rule:
+    ⚬ Auto-Approve: Immediately sets status = 'APPROVED' and writes to credit_ledger.
+    ⚬ Review-First: Sets status = 'PENDING' so an admin can one-click approve.
+5. Fallback: If a session/token expires or scraping fails, the UI surfaces a friendly message to Raiden ("Couldn't check automatically right now — you can submit manually!") and alerts the admin console.
+
+5. Key Integration Contract (AdGuard Home & OPNsense)
+
+⚬ AdGuard Home Sync (10.22.33.2):
+  ⚬ During Blackout (is_blocked = true): Push allow rules (@@||domain^$ctag=raiden or client-scoped) for every enabled row in whitelist_domains, followed by a catch-all block rule for the target client/group.
+  ⚬ During Unlocked Window (is_blocked = false): Disable/remove the catch-all block rule for the target group (keeping global ad/malware blocking active).
+⚬ Scheduler Loop: A background worker ticks every 30–60 seconds:
+  ⚬ Activates SCHEDULED redemptions whose starts_at <= now().
+  ⚬ Expires ACTIVE redemptions whose ends_at <= now() and re-applies the AdGuard block rule.
+⚬ OPNsense (10.22.33.1):
+  ⚬ Maintains DNS NAT redirect (port 53 -> AdGuard), blocks DoT (853) and QUIC (UDP 443) for managed groups, and exposes firewall alias toggles for hard L3/L4 cutoffs or admin bypasses.
+
+6. Recommended Tech Stack & MVP Milestones
+
+⚬ Backend / Worker: FastAPI (Python) or Node/Express + PostgreSQL + background cron/APScheduler. (Python is convenient if your Keybr/Khan Academy automation uses Playwright.)
+⚬ Frontend: React / Next.js or simple server-rendered UI with Tailwind CSS (mobile-friendly so Raiden can check credits on a tablet and you can approve from a phone).
+⚬ Phase 1 (Core MVP): PostgreSQL schema, Auth (Admin/Kid), manual work submission + approval queue, credit ledger, and AdGuard Home whitelist/block sync.
+⚬ Phase 2 (Redemption Windows): Morning/Afternoon/Evening blocks, countdown timer, scheduler loop, and manual admin bypass separation.
+⚬ Phase 3 (Automation): One-click Keybr & Khan Academy checker scripts, idempotency tracking, and run logs in Admin Console.
