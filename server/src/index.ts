@@ -15,6 +15,13 @@ import { closePool } from './db/pool.js';
 // ESM has no __dirname; derive it from the module URL.
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// Last-resort safety net: an unhandled promise rejection must NOT kill the
+// server (Express 4 does not catch async handler errors by default). Log it
+// and keep serving. This is a backstop; routes guard their own errors too.
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection (kept alive):', reason);
+});
+
 const app = express();
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -41,6 +48,15 @@ app.get('/health', (_req, res) => {
 
 // All API routes
 app.use(routes);
+
+// Central error handler (safety net). Routes already guard their own async
+// handlers via wrap(), but Express 4 can still surface errors here (e.g. from
+// middleware). Turn them into a 500 JSON response instead of a crash.
+app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Request error:', err);
+  const status = (err as any).status ?? (err as any).statusCode ?? 500;
+  res.status(status).json({ error: err.message || 'internal error' });
+});
 
 // Serve built frontend in production.
 // Resolve web/dist relative to THIS FILE, not process.cwd(): in Docker the

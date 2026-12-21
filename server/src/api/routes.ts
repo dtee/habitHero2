@@ -14,14 +14,45 @@ import { syncEnforcement } from '../enforcement/sync.js';
 
 const router = express.Router();
 
+// Safety net for async route handlers: Express 4 does NOT catch errors thrown
+// inside an async handler (they become unhandled rejections and can kill the
+// process). wrap() runs each function in order; if one is async and rejects
+// (or any throws), the error becomes a 500 response instead of a crash.
+type Handler = (req: express.Request, res: express.Response, next: express.NextFunction) => unknown;
+
+function wrap(...fns: Handler[]) {
+  const chain = (req: express.Request, res: express.Response, next: express.NextFunction): void => {
+    let idx = 0;
+    const fail = (err: unknown): void => {
+      console.error('Route handler error:', err);
+      if (!res.headersSent) res.status(500).json({ error: (err as Error)?.message || 'internal error' });
+      next(err instanceof Error ? err : new Error(String(err)));
+    };
+    const step = (): void => {
+      if (idx >= fns.length) return;
+      const fn = fns[idx++];
+      try {
+        const out = fn(req, res, step);
+        if (out && typeof (out as Promise<unknown>).then === 'function') {
+          (out as Promise<unknown>).catch(fail);
+        }
+      } catch (err) {
+        fail(err);
+      }
+    };
+    step();
+  };
+  return chain;
+}
+
 // ---------- Auth ----------
-router.post('/auth/login', async (req, res) => {
+router.post('/auth/login', wrap(async (req, res) => {
   const { username, password } = req.body ?? {};
   const user = await verifyLogin(username ?? '', password ?? '');
   if (!user) return res.status(401).json({ error: 'invalid credentials' });
   (req.session as any).user = user;
   res.json({ user, redirect: user.role === 'ADMIN' ? '/admin' : '/' });
-});
+}));
 
 router.post('/auth/logout', (req, res) => {
   (req.session as any).destroy();
@@ -33,7 +64,7 @@ router.get('/auth/me', requireAuth, (req, res) => {
 });
 
 // ---------- Kid: dashboard / earn-today strip ----------
-router.get('/api/me', requireAuth, async (req, res) => {
+router.get('/api/me', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
   const balance = await getBalance(user.id);
   const lifetime = await getLifetime(user.id);
@@ -91,16 +122,24 @@ router.get('/api/me', requireAuth, async (req, res) => {
       : null,
     activeBypass: bypass ? { endsAt: bypass.ends_at, reason: bypass.reason } : null,
   });
-});
+}));
 
 // ---------- Kid: manual submission ----------
-router.post('/api/submissions', requireAuth, async (req, res) => {
+router.post('/api/submissions', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
   const { workTypeId, units, note } = req.body ?? {};
   if (!workTypeId || !units || Number(units) <= 0) {
     return res.status(400).json({ error: 'workTypeId and positive units required' });
   }
-  const result = await computeCredits(workTypeId, user.id, Number(units));
+  let result: { credits: number; capped: boolean };
+  try {
+    result = await computeCredits(workTypeId, user.id, Number(units));
+  } catch (err) {
+    // Invalid or inactive work type. Express 4 does NOT catch async throws,
+    // so an unhandled rejection here used to kill the whole server process.
+    // Return a 4xx instead.
+    return res.status(400).json({ error: 'invalid or inactive work type', detail: (err as Error).message });
+  }
   const sub = await query<{ id: string }>(
     `INSERT INTO work_submissions (user_id, work_type_id, units_claimed, credits_calculated, source, status, notes)
      VALUES ($1, $2, $3, $4, 'MANUAL', 'PENDING', $5)
@@ -108,17 +147,17 @@ router.post('/api/submissions', requireAuth, async (req, res) => {
     [user.id, workTypeId, Number(units), result.credits, note ?? null]
   );
   res.json({ submissionId: sub.rows[0].id, credits: result.credits, capped: result.capped });
-});
+}));
 
 // ---------- Kid: auto-check trigger ----------
-router.post('/api/automation/run', requireAuth, async (req, res) => {
+router.post('/api/automation/run', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
   const run = await runAutoCheck(user.id, 'KID_BUTTON');
   res.json(run);
-});
+}));
 
 // ---------- Kid: history ----------
-router.get('/api/history', requireAuth, async (req, res) => {
+router.get('/api/history', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
   const submissions = await many(
     `SELECT ws.*, wt.name AS work_type_name
@@ -149,10 +188,10 @@ router.get('/api/history', requireAuth, async (req, res) => {
     [user.id]
   );
   res.json({ submissions, redemptions, ledger });
-});
+}));
 
 // ---------- Kid: packages + redeem ----------
-router.get('/api/packages', requireAuth, async (req, res) => {
+router.get('/api/packages', wrap(requireAuth, async (req, res) => {
   const packages = await many(
     `SELECT id, name, credit_cost, duration_minutes, window_start, window_end
      FROM access_packages WHERE is_active = true ORDER BY credit_cost`
@@ -172,9 +211,9 @@ router.get('/api/packages', requireAuth, async (req, res) => {
     balance,
     lockedByActivePass: locked,
   });
-});
+}));
 
-router.post('/api/redemptions', requireAuth, async (req, res) => {
+router.post('/api/redemptions', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
   const { packageId } = req.body ?? {};
   const pkg = await one<{ id: string; name: string; credit_cost: number; duration_minutes: number | null; window_start: string | null; window_end: string | null }>(
@@ -214,19 +253,37 @@ router.post('/api/redemptions', requireAuth, async (req, res) => {
     startsAt = new Date();
     endsAt = new Date(startsAt.getTime() + pkg.duration_minutes * 60_000);
   } else {
-    // Fixed block: starts at window_start today (or tomorrow if past)
-    const nowLocal = new Date().toLocaleString('en-US', { timeZone: tz });
-    const nowHourMin = nowLocal.split(' ')[1].split(':').slice(0, 2).join(':');
+    // Fixed block: starts at window_start today (or tomorrow if the window
+    // has already passed today). Use 24-hour local time in the configured
+    // timezone — toLocaleString('en-US') yields 12-hour ("7:53:20 PM"), which
+    // mis-parsed PM as AM and scheduled a past window as ACTIVE.
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const parts = fmt.formatToParts(new Date());
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '0';
+    const nowH = Number(get('hour'));
+    const nowM = Number(get('minute'));
+    const nowMinutes = nowH * 60 + nowM;
     const [wsH, wsM] = pkg.window_start!.split(':').map(Number);
     const windowMinutes = wsH * 60 + wsM;
-    const [nowH, nowM] = nowHourMin.split(':').map(Number);
-    const nowMinutes = nowH * 60 + nowM;
     const todayOrTomorrow = nowMinutes > windowMinutes ? 1 : 0;
-    startsAt = new Date(new Date().setDate(new Date().getDate() + todayOrTomorrow));
-    startsAt.setHours(wsH, wsM, 0, 0);
+    // Build the window start as a local-time wall clock, then convert to UTC.
+    // setDate/setHours operate in the OS timezone; the OS tz matches the
+    // configured household tz in this deployment (America/Los_Angeles).
+    const start = new Date(Date.now() + todayOrTomorrow * 86_400_000);
+    start.setHours(wsH, wsM, 0, 0);
     const [weH, weM] = pkg.window_end!.split(':').map(Number);
-    endsAt = new Date(startsAt);
-    endsAt.setHours(weH, weM, 0, 0);
+    const end = new Date(start);
+    end.setHours(weH, weM, 0, 0);
+    // If the window_end is earlier than window_start (crosses midnight), the
+    // end belongs to the next day.
+    if (end <= start) end.setDate(end.getDate() + 1);
+    startsAt = start;
+    endsAt = end;
   }
 
   const redemption = await query<{ id: string }>(
@@ -256,10 +313,10 @@ router.post('/api/redemptions', requireAuth, async (req, res) => {
     creditsSpent: pkg.credit_cost,
     balanceAfter: balance - pkg.credit_cost,
   });
-});
+}));
 
 // ---------- Admin: approval queue ----------
-router.get('/api/admin/submissions', requireAdmin, async (req, res) => {
+router.get('/api/admin/submissions', wrap(requireAdmin, async (req, res) => {
   const subs = await many(
     `SELECT ws.*, wt.name AS work_type_name, u.display_name AS user_name
      FROM work_submissions ws
@@ -269,11 +326,11 @@ router.get('/api/admin/submissions', requireAdmin, async (req, res) => {
      ORDER BY ws.submitted_at`
   );
   res.json({ submissions: subs });
-});
+}));
 
-router.post('/api/admin/submissions/:id/approve', requireAdmin, async (req, res) => {
+router.post('/api/admin/submissions/:id/approve', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
-  const { id } = req.params;
+  const { id } = req.params as { id: string };
   const { creditsOverride } = req.body ?? {};
   const sub = await one<{ id: string; user_id: string; work_type_id: string; credits_calculated: number; units_claimed: string }>(
     `SELECT id, user_id, work_type_id, credits_calculated, units_claimed FROM work_submissions WHERE id = $1 AND status = 'PENDING'`,
@@ -299,11 +356,11 @@ router.post('/api/admin/submissions/:id/approve', requireAdmin, async (req, res)
     [admin.id, id, JSON.stringify({ credits })]
   );
   res.json({ ok: true, credits });
-});
+}));
 
-router.post('/api/admin/submissions/:id/reject', requireAdmin, async (req, res) => {
+router.post('/api/admin/submissions/:id/reject', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
-  const { id } = req.params;
+  const { id } = req.params as { id: string };
   const { reason } = req.body ?? {};
   const sub = await one<{ id: string }>(
     `SELECT id FROM work_submissions WHERE id = $1 AND status = 'PENDING'`,
@@ -319,10 +376,10 @@ router.post('/api/admin/submissions/:id/reject', requireAdmin, async (req, res) 
     [admin.id, id, JSON.stringify({ reason })]
   );
   res.json({ ok: true });
-});
+}));
 
 // ---------- Admin: calendar (day-over-day) ----------
-router.get('/api/admin/calendar', requireAdmin, async (req, res) => {
+router.get('/api/admin/calendar', wrap(requireAdmin, async (req, res) => {
   const date = (req.query.date as string) ?? new Date().toISOString().slice(0, 10);
   const dayCredits = await many(
     `SELECT wt.name AS work_type, SUM(l.delta) AS credits, COUNT(*) AS entries
@@ -352,10 +409,10 @@ router.get('/api/admin/calendar', requireAdmin, async (req, res) => {
     [date]
   );
   res.json({ date, credits: dayCredits, submissions: daySubmissions, redemptions: dayRedemptions, bypasses: dayBypasses });
-});
+}));
 
 // ---------- Admin: overrides (bonus/deduct) ----------
-router.post('/api/admin/overrides', requireAdmin, async (req, res) => {
+router.post('/api/admin/overrides', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { userId, delta, reason } = req.body ?? {};
   if (!userId || !delta || !reason) return res.status(400).json({ error: 'userId, delta, and reason required' });
@@ -365,10 +422,10 @@ router.post('/api/admin/overrides', requireAdmin, async (req, res) => {
     [admin.id, userId, JSON.stringify({ delta, reason })]
   );
   res.json({ ok: true });
-});
+}));
 
 // ---------- Admin: emergency bypass ----------
-router.post('/api/admin/bypass', requireAdmin, async (req, res) => {
+router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { groupId, minutes, reason } = req.body ?? {};
   if (!groupId || !minutes || !reason) return res.status(400).json({ error: 'groupId, minutes, and reason required' });
@@ -386,15 +443,49 @@ router.post('/api/admin/bypass', requireAdmin, async (req, res) => {
   );
   await syncEnforcement();
   res.json({ ok: true, bypassId: bypass.rows[0].id, endsAt });
-});
+}));
+
+// ---------- Admin: force blackout (kill-switch, spec.md §3.B.1) ----------
+// Overrides passes AND bypasses for the group: pushes the catch-all block
+// rule regardless of active redemptions. Toggling off restores normal
+// redemption/bypass logic.
+router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { groupId, enabled } = req.body ?? {};
+  const on = enabled ?? true; // default: turn blackout ON
+  let group: { id: string; name: string } | undefined;
+  if (groupId) {
+    const g = await one<{ id: string; name: string }>(`SELECT id, name FROM device_groups WHERE id = $1`, [groupId]);
+    if (!g) return res.status(404).json({ error: 'group not found' });
+    group = g;
+  } else {
+    const groups = await many<{ id: string; name: string }>(`SELECT id, name FROM device_groups ORDER BY name`);
+    if (groups.length === 0) return res.status(500).json({ error: 'no device groups configured' });
+    // No groupId: apply to ALL groups (household-wide kill-switch)
+    await query(`UPDATE device_groups SET force_blackout = $1`, [on]);
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', 'all', $2)`,
+      [admin.id, JSON.stringify({ enabled: on })]
+    );
+    await syncEnforcement();
+    return res.json({ ok: true, scope: 'all', enabled: on, groups: groups.map((g) => g.name) });
+  }
+  await query(`UPDATE device_groups SET force_blackout = $1 WHERE id = $2`, [on, group.id]);
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
+    [admin.id, group.id, JSON.stringify({ enabled: on })]
+  );
+  await syncEnforcement();
+  res.json({ ok: true, groupId: group.id, groupName: group.name, enabled: on });
+}));
 
 // ---------- Admin: whitelist / work types / packages / devices CRUD ----------
-router.get('/api/admin/whitelist', requireAdmin, async (_req, res) => {
+router.get('/api/admin/whitelist', wrap(requireAdmin, async (_req, res) => {
   const rows = await many(`SELECT * FROM whitelist_domains ORDER BY category, domain`);
   res.json({ whitelist: rows });
-});
+}));
 
-router.post('/api/admin/whitelist', requireAdmin, async (req, res) => {
+router.post('/api/admin/whitelist', wrap(requireAdmin, async (req, res) => {
   const { groupId, domain, category, notes } = req.body ?? {};
   if (!groupId || !domain) return res.status(400).json({ error: 'groupId and domain required' });
   await query(
@@ -405,20 +496,20 @@ router.post('/api/admin/whitelist', requireAdmin, async (req, res) => {
   );
   await syncEnforcement();
   res.json({ ok: true });
-});
+}));
 
-router.delete('/api/admin/whitelist/:id', requireAdmin, async (req, res) => {
-  await query(`DELETE FROM whitelist_domains WHERE id = $1`, [req.params.id]);
+router.delete('/api/admin/whitelist/:id', wrap(requireAdmin, async (req, res) => {
+  await query(`DELETE FROM whitelist_domains WHERE id = $1`, [req.params.id as string]);
   await syncEnforcement();
   res.json({ ok: true });
-});
+}));
 
-router.get('/api/admin/work-types', requireAdmin, async (_req, res) => {
+router.get('/api/admin/work-types', wrap(requireAdmin, async (_req, res) => {
   const rows = await many(`SELECT * FROM work_types ORDER BY name`);
   res.json({ workTypes: rows });
-});
+}));
 
-router.post('/api/admin/work-types', requireAdmin, async (req, res) => {
+router.post('/api/admin/work-types', wrap(requireAdmin, async (req, res) => {
   const { name, unitLabel, creditPerUnit, dailyCapUnits, verificationMode, automationKey, autoApprove } = req.body ?? {};
   if (!name || !unitLabel || !creditPerUnit || !verificationMode) {
     return res.status(400).json({ error: 'name, unitLabel, creditPerUnit, verificationMode required' });
@@ -433,14 +524,14 @@ router.post('/api/admin/work-types', requireAdmin, async (req, res) => {
     [name, unitLabel, Number(creditPerUnit), dailyCapUnits ? Number(dailyCapUnits) : null, verificationMode, automationKey ?? null, autoApprove ?? false]
   );
   res.json({ ok: true });
-});
+}));
 
-router.get('/api/admin/packages', requireAdmin, async (_req, res) => {
+router.get('/api/admin/packages', wrap(requireAdmin, async (_req, res) => {
   const rows = await many(`SELECT * FROM access_packages ORDER BY credit_cost`);
   res.json({ packages: rows });
-});
+}));
 
-router.post('/api/admin/packages', requireAdmin, async (req, res) => {
+router.post('/api/admin/packages', wrap(requireAdmin, async (req, res) => {
   const { name, creditCost, durationMinutes, windowStart, windowEnd } = req.body ?? {};
   if (!name || !creditCost) return res.status(400).json({ error: 'name and creditCost required' });
   await query(
@@ -454,16 +545,16 @@ router.post('/api/admin/packages', requireAdmin, async (req, res) => {
     [name, Number(creditCost), durationMinutes ? Number(durationMinutes) : null, windowStart ?? null, windowEnd ?? null]
   );
   res.json({ ok: true });
-});
+}));
 
-router.get('/api/admin/devices', requireAdmin, async (_req, res) => {
+router.get('/api/admin/devices', wrap(requireAdmin, async (_req, res) => {
   const rows = await many(
     `SELECT d.*, dg.name AS group_name FROM devices d JOIN device_groups dg ON dg.id = d.group_id ORDER BY dg.name, d.name`
   );
   res.json({ devices: rows });
-});
+}));
 
-router.post('/api/admin/devices', requireAdmin, async (req, res) => {
+router.post('/api/admin/devices', wrap(requireAdmin, async (req, res) => {
   const { groupId, name, mac, ip, adguardClientId } = req.body ?? {};
   if (!groupId || !name) return res.status(400).json({ error: 'groupId and name required' });
   await query(
@@ -472,18 +563,18 @@ router.post('/api/admin/devices', requireAdmin, async (req, res) => {
     [groupId, name, mac ?? null, ip ?? null, adguardClientId ?? null]
   );
   res.json({ ok: true });
-});
+}));
 
 // ---------- Admin: automation logs ----------
-router.get('/api/admin/automation', requireAdmin, async (_req, res) => {
+router.get('/api/admin/automation', wrap(requireAdmin, async (_req, res) => {
   const runs = await many(
     `SELECT * FROM automation_runs ORDER BY started_at DESC LIMIT 30`
   );
   res.json({ runs });
-});
+}));
 
 // ---------- Admin: settings + connectivity test ----------
-router.get('/api/admin/settings', requireAdmin, async (_req, res) => {
+router.get('/api/admin/settings', wrap(requireAdmin, async (_req, res) => {
   const s = await getSettings();
   // Never expose secret values — only whether they are set
   res.json({
@@ -497,9 +588,9 @@ router.get('/api/admin/settings', requireAdmin, async (_req, res) => {
     keybrProfileUrl: s.keybrProfileUrl,
     browserlessUrl: s.browserlessUrl,
   });
-});
+}));
 
-router.post('/api/admin/settings', requireAdmin, async (req, res) => {
+router.post('/api/admin/settings', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { key, value, isSecret } = req.body ?? {};
   if (!key || value === undefined) return res.status(400).json({ error: 'key and value required' });
@@ -509,17 +600,17 @@ router.post('/api/admin/settings', requireAdmin, async (req, res) => {
     [admin.id, key]
   );
   res.json({ ok: true });
-});
+}));
 
-router.post('/api/admin/settings/test', requireAdmin, async (_req, res) => {
+router.post('/api/admin/settings/test', wrap(requireAdmin, async (_req, res) => {
   const adguard = new AdGuardClient();
   const opnsense = new OpnsenseClient();
   const [adguardOk, opnsenseOk] = await Promise.all([adguard.ping(), opnsense.ping()]);
   res.json({ adguardOk, opnsenseOk });
-});
+}));
 
 // ---------- Admin: network status ----------
-router.get('/api/admin/network-status', requireAdmin, async (_req, res) => {
+router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => {
   const adguard = new AdGuardClient();
   const opnsense = new OpnsenseClient();
   const [adguardOk, opnsenseOk] = await Promise.all([adguard.ping(), opnsense.ping()]);
@@ -536,6 +627,6 @@ router.get('/api/admin/network-status', requireAdmin, async (_req, res) => {
      WHERE mb.status = 'ACTIVE' AND mb.ends_at > now()`
   );
   res.json({ adguardOk, opnsenseOk, activeRedemptions, activeBypasses });
-});
+}));
 
 export default router;

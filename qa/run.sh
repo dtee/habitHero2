@@ -20,8 +20,31 @@ log() { echo "$1" | tee -a "$RESULTS"; }
 pass() { PASS=$((PASS+1)); log "PASS  $1"; }
 fail() { FAIL=$((FAIL+1)); log "FAIL  $1"; }
 
-# Helper: GET with cookie jar, extract JSON field via python
-jget() { python3 -c "import json,sys; d=json.load(sys.stdin); print(d$2)" 2>/dev/null <<< "$1"; }
+# Helper: extract a JSON field from a JSON string via python.
+# $1 = JSON string, $2 = dot-path like .redirect or .user.role
+# Walks nested dicts/lists; prints "" when the path is missing (so callers
+# can compare against an expected value).
+jget() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+raw, path = sys.argv[1], sys.argv[2]
+try:
+    d = json.loads(raw)
+except Exception:
+    print("")
+    sys.exit(0)
+# .a.b.c  ->  ["a","b","c"]; leading dot stripped
+parts = [p for p in path.split(".") if p]
+cur = d
+try:
+    for p in parts:
+        cur = cur[p]
+except (KeyError, IndexError, TypeError):
+    print("")
+    sys.exit(0)
+print(cur if cur is not None else "")
+PY
+}
 
 echo "=== Habit Hero QA battery ===" | tee -a "$RESULTS"
 echo "Server: $BASE | AdGuard: $AGH" | tee -a "$RESULTS"
