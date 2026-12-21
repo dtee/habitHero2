@@ -18,7 +18,10 @@ npm install
 # Apply schema to both databases
 psql "$DATABASE_URL" -f server/src/db/schema.sql
 
-# Seed initial data (users, work types, packages, whitelist)
+# Existing password-auth database: apply the OIDC migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/001-oidc-auth.sql
+
+# Seed initial data (work types, packages, whitelist)
 cd server && npx tsx src/db/seed.ts
 
 # Development (two terminals)
@@ -38,10 +41,42 @@ node server/dist/index.js
 | `SESSION_SECRET` | Express session signing secret |
 | `APP_SECRET` | AES key for encrypting settings secrets |
 | `PORT` | Server port (default 3000) |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | Seed script: admin credentials |
-| `KID_USERNAME` / `KID_PASSWORD` | Seed script: kid credentials |
+| `OIDC_ISSUER_URL` | Pocket ID issuer (default `https://id.toptee.win`; discovery at `/.well-known/openid-configuration`) |
+| `OIDC_CLIENT_ID` | Pocket ID OIDC client ID |
+| `OIDC_CLIENT_SECRET` | Pocket ID OIDC client secret |
+| `OIDC_REDIRECT_URI` | Callback URL, e.g. `https://habithero.home.toptee.win/auth/callback` |
+| `OIDC_SCOPES` | Requested scopes (default `openid profile email groups`) |
+| `OIDC_ADMIN_GROUP` | Pocket ID group that maps to role `admin` (default `admin`) |
+| `OIDC_USER_GROUP` | Pocket ID group that maps to role `user` (default `user`) |
+| `KID_USERNAME` | Optional legacy username used by seed to attach the default Keybr link |
+| `KEYBR_PROFILE_URL` | Seed script: initial Keybr profile link for the legacy kid account |
+
+The server reads these variables from the process environment, and also loads a
+`.env` file in the repository root when present (real environment variables win).
+Never commit `.env` or secrets.
+
+## Authentication (Pocket ID OIDC)
+
+Habit Hero no longer stores local passwords. All browser pages require a Pocket ID
+login using OpenID Connect Authorization Code Flow with PKCE (`S256`):
+
+1. An unauthenticated request to any app page gets a `302` to `/auth/login`, which
+   redirects to Pocket ID. There is no local login form.
+2. `/auth/callback` validates `state`, `nonce`, PKCE `code_verifier`, the ID token
+   signature (JWKS), issuer, audience and expiry. Failures render an error page
+   with a **Try again** button instead of redirecting (no redirect loops).
+3. The session is a 30-day `HttpOnly`, `Secure`, `SameSite=Lax` cookie. Set
+   `COOKIE_SECURE=false` only for local HTTP testing.
+4. Users are keyed by Pocket ID's immutable `sub` claim (`users.external_id`),
+   not email. `email`, `display_name` and role sync on every login.
+5. Group mapping: `OIDC_ADMIN_GROUP` -> `admin` (full access),
+   `OIDC_USER_GROUP` -> `user` (standard access). Accounts in neither group get
+   `403 Forbidden` and are not created. Standard users also get `403` on every
+   `/api/admin/*` route, admin mutation and `/admin` page.
+6. `POST /auth/logout` destroys the local session and clears the cookie.
 
 Integration credentials (AdGuard, OPNsense, Browserless) are stored in the `settings` table, editable via `/admin/settings` — not in env files.
+Per-user external accounts (e.g. Raiden's Keybr profile URL used by the auto-checker) are stored in `user_links` and editable via `/admin/users`.
 
 ## Architecture
 
@@ -51,11 +86,12 @@ server/                   # Express + TypeScript backend
   src/db/schema.sql       # Fresh PostgreSQL schema (source of truth)
   src/db/seed.ts          # Idempotent seed data
   src/api/routes.ts       # All REST endpoints
-  src/services/           # Credit ledger, auth, AdGuard, OPNsense, settings
+  src/auth/               # OIDC login/callback/logout routes
+  src/services/           # Credit ledger, OIDC/auth, AdGuard, OPNsense, settings
   src/enforcement/        # RuleBuilder, SyncService, scheduler
   src/crawlers/           # Keybr + Khan Academy scrapers, watermark engine
 web/                      # React + Vite + Tailwind frontend
-  src/pages/              # Login, kid portal, admin console
+  src/pages/              # Kid portal, admin console
 ```
 
 ## Credit Economy
@@ -73,4 +109,3 @@ See `specs/credit-economy.md` for the full table. Summary:
 3. RuleBuilder computes desired AdGuard rules from DB state
 4. SyncService pushes rules to AdGuard Home
 5. Manual bypass (emergency unblock) is a separate state machine — never touches credits
-

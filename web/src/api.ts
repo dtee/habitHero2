@@ -12,18 +12,16 @@ export async function api(path: string, options: RequestInit = {}) {
     },
     credentials: 'include',
   });
+  if (res.status === 401 && !path.startsWith('/auth/')) {
+    // Session expired or missing: hand off to the server-side Pocket ID flow.
+    window.location.assign('/auth/login');
+    throw new Error('Session expired — redirecting to sign-in');
+  }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error ?? `HTTP ${res.status}`);
   }
   return res.json();
-}
-
-export async function login(username: string, password: string) {
-  return api('/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({ username, password }),
-  });
 }
 
 export async function logout() {
@@ -166,4 +164,22 @@ export async function testConnections() {
 
 export async function getNetworkStatus() {
   return api('/api/admin/network-status');
+}
+
+// Admin: users & per-user linked accounts (e.g. Keybr profile)
+export async function getUsers() {
+  return api('/api/admin/users');
+}
+
+export async function saveUserLink(userId: string, data: { provider: string; label?: string; url: string }) {
+  return api(`/api/admin/users/${userId}/links`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deleteUserLink(userId: string, provider: string) {
+  return api(`/api/admin/users/${userId}/links/${encodeURIComponent(provider)}`, {
+    method: 'DELETE',
+  });
 }

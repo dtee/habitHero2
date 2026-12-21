@@ -24,11 +24,13 @@ A clean relational schema using an immutable credit ledger so balances can alway
 -- 1. Users & Auth
 CREATE TABLE users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    username TEXT UNIQUE NOT NULL,
+    external_id TEXT UNIQUE NOT NULL,       -- Pocket ID immutable sub claim
+    username TEXT UNIQUE,
+    email TEXT,                             -- synced from OIDC each login
     display_name TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'KID')),
-    password_hash TEXT NOT NULL,
-    created_at TIMESTAMPTZ DEFAULT now()
+    role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
+    created_at TIMESTAMPTZ DEFAULT now(),
+    last_login_at TIMESTAMPTZ
 );
 
 -- 2. Managed Device Groups (synced with AdGuard Home / OPNsense)
@@ -126,6 +128,22 @@ CREATE TABLE access_redemptions (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
+-- 8. Per-User External Account Links
+-- External accounts/links that belong to a specific user (not to the
+-- household). Used by automated checkers and for quick admin reference,
+-- e.g. provider = 'keybr', url = 'https://www.keybr.com/profile/...'.
+CREATE TABLE user_links (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,                 -- short slug, e.g. 'keybr', 'khan_academy'
+    label TEXT,                             -- optional human label
+    url TEXT NOT NULL,                      -- http(s) link to the user's account/profile
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_id, provider)
+);
+CREATE INDEX idx_user_links_user ON user_links (user_id);
+
 
 3. UI & UX Design Specification
 
@@ -151,8 +169,15 @@ B. Admin Flow (Parent Console)
 
 Built for fast approvals and safe network control.
 
+0. Console Navigation (shared by every /admin page)
+  ⚬ Left sidebar on desktop listing all admin pages, current page highlighted, Log out at the bottom.
+  ⚬ Phones: sidebar collapses to a Menu button; tapping it opens the page list as a dropdown that closes after a choice.
+  ⚬ Breadcrumb above each page (Admin › current page); Admin links back to the Overview.
+  ⚬ One click switches pages from anywhere — no browser back button required.
+
 1. Overview & Approval Queue (/admin)
   ⚬ Pending Approvals: Table/cards of Raiden’s manual (and any flagged auto) submissions with one-click Approve, Edit Credit & Approve, or Reject (with optional reason).
+  ⚬ Enforcement Status: a single at-a-glance answer to "are we in blackout mode right now?" — a headline (BLOCKED MODE / UNLOCKED), one row per device group with its state (Blocked / Unlocked by pass / Unlocked by emergency bypass) and reason (force_blackout, no active pass, pass name + end time, bypass reason + end time), the last AdGuard push timestamp or its failure, and a Refresh button. Computed from the same desired-rule function the sync pushes, and compared with the rules AdGuard currently holds, so a stale or failed push is visible. Exposed by GET /api/admin/network-status.
   ⚬ Live Network Status: Current state of AdGuard Home sync, OPNsense API connectivity, and active unlock timers.
   ⚬ Quick Override: Buttons to Grant 15m Bonus, Force Blackout Now, or Manual Bypass (1 hr) with automatic expiration.
 2. Device Groups & Enforcement (/admin/devices)
@@ -168,13 +193,19 @@ Built for fast approvals and safe network control.
   ⚬ Direct Manual Credit Adjustment tool (bonus or deduction with mandatory reason written to credit_ledger).
 5. Automation Logs (/admin/automation)
   ⚬ History of every automated script run (triggered by Raiden or scheduled), stdout/summary JSON, credits calculated, and any auth/cookie expiration alerts for Khan Academy or Keybr.
+6. Users & Linked Accounts (/admin/users)
+  ⚬ List every user (admin and user) with role, username/email, display name, and last login.
+  ⚬ Attach, edit, or remove external account links for a user: a provider slug (e.g. keybr, khan_academy), an optional label, and an http(s) URL.
+  ⚬ Each user/provider pair is unique; saving an existing provider updates that link. Link changes are written to audit_logs.
+  ⚬ The Keybr profile link configured here for a user is the account the Keybr checker reads for that user; the legacy household-wide keybr.profile_url setting is no longer used.
 
 4. Automated Verification Flow (Keybr & Khan Academy)
 
 1. Trigger: Raiden clicks Check My Work (Auto) in the UI -> POST /api/automation/run with { providers: ["keybr", "khan_academy"] }.
 2. Job Execution: Backend creates a run record and dispatches a lightweight worker script (Python/Playwright or API client depending on provider) inside a container.
 3. Provider Checks & Deduplication:
-  ⚬ Keybr: Checks today's logged practice time/lessons since last_synced_at.
+  ⚬ Account Resolution: each provider account is resolved from the run's user, not from a global setting. The Keybr checker reads the `user_links` row for that user with `provider = 'keybr'` (managed at /admin/users). If the user has no keybr link, the Keybr check fails with "No Keybr profile link configured for this user" and the normal fallback message is shown.
+  ⚬ Keybr: Checks today's logged practice time/lessons on the user's linked Keybr profile since last_synced_at.
   ⚬ Khan Academy: Checks today's completed minutes/exercises/skills.
   ⚬ Idempotency: Compares against evidence_json / day watermark in PostgreSQL so clicking the button twice never double-awards credits for the same work.
 4. Entry Creation:
@@ -195,6 +226,9 @@ Built for fast approvals and safe network control.
   ⚬ Expires ACTIVE redemptions whose ends_at <= now() and re-applies the AdGuard block rule.
 ⚬ OPNsense (10.22.33.1):
   ⚬ Maintains DNS NAT redirect (port 53 -> AdGuard), blocks DoT (853) and QUIC (UDP 443) for managed groups, and exposes firewall alias toggles for hard L3/L4 cutoffs or admin bypasses.
+⚬ Status Check (read-only, used by /admin):
+  ⚬ GET /api/admin/network-status returns: per-device-group enforcement state (blocked/unlocked + reason), the overall blocked flag, whether the rules AdGuard actually holds match what Habit Hero last wanted (in sync / drifted), the last push timestamp and any push error, and AdGuard/OPNsense reachability.
+  ⚬ It never mutates state. Drift detection compares the live AdGuard user rules against the desired set built from the DB, so a failed or partial push shows up as "drifted" instead of being silently trusted.
 
 6. Recommended Tech Stack & MVP Milestones
 

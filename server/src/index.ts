@@ -1,13 +1,16 @@
 /**
  * Habit Hero server entry point.
- * Express app + session auth + API routes + enforcement scheduler.
+ * Express app + OIDC session auth + API routes + enforcement scheduler.
  */
+import './env.js';
 import express from 'express';
 import session from 'express-session';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { sessionStore } from './services/store.js';
+import authRoutes from './auth/routes.js';
 import routes from './api/routes.js';
+import { requireAdmin, requirePageAuth, SESSION_MAX_AGE_MS, isSecureCookie } from './services/auth.js';
 import { startScheduler } from './enforcement/scheduler.js';
 import { bootSync } from './enforcement/sync.js';
 import { closePool } from './db/pool.js';
@@ -25,6 +28,10 @@ process.on('unhandledRejection', (reason) => {
 const app = express();
 const PORT = Number(process.env.PORT ?? 3000);
 
+// Behind a TLS-terminating reverse proxy (https://habithero.home.toptee.win),
+// trust X-Forwarded-Proto so Secure session cookies are set correctly.
+app.set('trust proxy', 1);
+
 app.use(express.json());
 
 app.use(
@@ -33,10 +40,13 @@ app.use(
     secret: process.env.SESSION_SECRET ?? 'habit-hero-dev-secret',
     resave: false,
     saveUninitialized: false,
+    rolling: true,
     cookie: {
       httpOnly: true,
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+      secure: isSecureCookie(),
+      maxAge: SESSION_MAX_AGE_MS, // 30 days
       sameSite: 'lax',
+      path: '/',
     },
   })
 );
@@ -46,8 +56,26 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', uptime: process.uptime() });
 });
 
+// Pocket ID OIDC routes (login, callback, error, logout, me)
+app.use(authRoutes);
+
+// All admin APIs require an admin session; every API requires a session.
+// Individual route handlers still keep their own checks as defense in depth.
+app.use('/api/admin', requireAdmin);
+app.use('/api', (req, res, next) => {
+  if (!(req.session as any)?.user) {
+    return res.status(401).json({ error: 'not authenticated' });
+  }
+  next();
+});
+
 // All API routes
 app.use(routes);
+
+// Unknown API paths must not fall through to the SPA HTML.
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'not found' });
+});
 
 // Central error handler (safety net). Routes already guard their own async
 // handlers via wrap(), but Express 4 can still surface errors here (e.g. from
@@ -65,7 +93,14 @@ app.use((err: Error, _req: express.Request, res: express.Response, _next: expres
 // (missing). __dirname is stable across both layouts (local dev and Docker).
 if (process.env.NODE_ENV === 'production') {
   const webDist = path.join(__dirname, '..', '..', 'web', 'dist');
-  app.use(express.static(webDist));
+  // Static JS/CSS bundles can load without a session so the error page/SPA
+  // shell still renders; app pages below are gated by requirePageAuth.
+  app.use('/assets', express.static(path.join(webDist, 'assets')));
+
+  // Unauthenticated app pages 302 -> /auth/login; standard users get 403 on
+  // /admin pages. /api and /auth routes were already handled above.
+  app.use(requirePageAuth);
+  app.use(express.static(webDist, { index: false }));
   app.get('*', (_req, res) => {
     res.sendFile(path.join(webDist, 'index.html'));
   });

@@ -1,18 +1,25 @@
 /**
- * All REST routes. Kid routes under /api, admin routes under /api/admin.
- * Auth: session cookie; role middleware blocks KID from admin routes.
+ * All REST routes. User routes under /api, admin routes under /api/admin.
+ * Auth: OIDC session cookie; role middleware blocks standard users from admin routes.
  */
 import express from 'express';
-import { requireAuth, requireAdmin, verifyLogin } from '../services/auth.js';
+import { requireAuth, requireAdmin } from '../services/auth.js';
 import { getBalance, getLifetime, appendLedger, computeCredits } from '../services/credit.js';
 import { query, one, many } from '../db/pool.js';
 import { AdGuardClient } from '../services/adguard.js';
 import { OpnsenseClient } from '../services/opnsense.js';
 import { getSettings, updateSetting } from '../services/settings.js';
+import { normalizeProvider, normalizeLabel, normalizeLinkUrl } from '../services/userLinks.js';
 import { runAutoCheck } from '../crawlers/runner.js';
-import { syncEnforcement } from '../enforcement/sync.js';
+import { syncEnforcement, getSyncStatus } from '../enforcement/sync.js';
+import { buildDesiredRules } from '../enforcement/ruleBuilder.js';
 
 const router = express.Router();
+
+// Every /api/admin route is admin-only. Individual handlers also repeat the
+// middleware as defense in depth, but this single guard ensures no admin route
+// can be added without authorization.
+router.use('/api/admin', requireAdmin);
 
 // Safety net for async route handlers: Express 4 does NOT catch errors thrown
 // inside an async handler (they become unhandled rejections and can kill the
@@ -44,24 +51,6 @@ function wrap(...fns: Handler[]) {
   };
   return chain;
 }
-
-// ---------- Auth ----------
-router.post('/auth/login', wrap(async (req, res) => {
-  const { username, password } = req.body ?? {};
-  const user = await verifyLogin(username ?? '', password ?? '');
-  if (!user) return res.status(401).json({ error: 'invalid credentials' });
-  (req.session as any).user = user;
-  res.json({ user, redirect: user.role === 'ADMIN' ? '/admin' : '/' });
-}));
-
-router.post('/auth/logout', (req, res) => {
-  (req.session as any).destroy();
-  res.json({ ok: true });
-});
-
-router.get('/auth/me', requireAuth, (req, res) => {
-  res.json({ user: (req.session as any).user });
-});
 
 // ---------- Kid: dashboard / earn-today strip ----------
 router.get('/api/me', wrap(requireAuth, async (req, res) => {
@@ -565,6 +554,84 @@ router.post('/api/admin/devices', wrap(requireAdmin, async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------- Admin: users & linked accounts ----------
+router.get('/api/admin/users', wrap(requireAdmin, async (_req, res) => {
+  const users = await many<{ id: string; external_id: string; username: string | null; email: string | null; display_name: string; role: string; created_at: Date; last_login_at: Date | null }>(
+    `SELECT id, external_id, username, email, display_name, role, created_at, last_login_at
+     FROM users ORDER BY role DESC, username`
+  );
+  const links = await many<{ id: string; user_id: string; provider: string; label: string | null; url: string; updated_at: Date }>(
+    `SELECT id, user_id, provider, label, url, updated_at FROM user_links ORDER BY provider`
+  );
+  res.json({
+    users: users.map((u) => ({
+      id: u.id,
+      externalId: u.external_id,
+      username: u.username,
+      email: u.email,
+      displayName: u.display_name,
+      role: u.role,
+      createdAt: u.created_at,
+      lastLoginAt: u.last_login_at,
+      links: links
+        .filter((l) => l.user_id === u.id)
+        .map((l) => ({ id: l.id, provider: l.provider, label: l.label, url: l.url, updatedAt: l.updated_at })),
+    })),
+  });
+}));
+
+router.post('/api/admin/users/:id/links', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id } = req.params as { id: string };
+  const { provider: rawProvider, label: rawLabel, url: rawUrl } = req.body ?? {};
+  const provider = normalizeProvider(rawProvider);
+  if (!provider) return res.status(400).json({ error: 'provider must be a lowercase slug (a-z, 0-9, _, -)' });
+  const url = normalizeLinkUrl(rawUrl);
+  if (!url) return res.status(400).json({ error: 'url must be an http:// or https:// link' });
+  const label = normalizeLabel(rawLabel);
+  const user = await one<{ id: string }>(`SELECT id FROM users WHERE id = $1`, [id]);
+  if (!user) return res.status(404).json({ error: 'user not found' });
+  const link = await one<{ id: string; provider: string; label: string | null; url: string; updated_at: Date }>(
+    `INSERT INTO user_links (user_id, provider, label, url, updated_at)
+     VALUES ($1, $2, $3, $4, now())
+     ON CONFLICT (user_id, provider) DO UPDATE
+       SET label = EXCLUDED.label, url = EXCLUDED.url, updated_at = now()
+     RETURNING id, provider, label, url, updated_at`,
+    [id, provider, label, url]
+  );
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_LINK_UPDATED', $2, $3)`,
+    [admin.id, `${id}:${provider}`, JSON.stringify({ url })]
+  );
+  res.json({
+    ok: true,
+    link: {
+      id: link!.id,
+      provider: link!.provider,
+      label: link!.label,
+      url: link!.url,
+      updatedAt: link!.updated_at,
+    },
+  });
+}));
+
+router.delete('/api/admin/users/:id/links/:provider', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id, provider: rawProvider } = req.params as { id: string; provider: string };
+  const provider = normalizeProvider(rawProvider);
+  if (!provider) return res.status(400).json({ error: 'invalid provider' });
+  const deleted = await one<{ id: string }>(
+    `DELETE FROM user_links WHERE user_id = $1 AND provider = $2 RETURNING id`,
+    [id, provider]
+  );
+  if (!deleted) return res.status(404).json({ error: 'link not found' });
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'USER_LINK_DELETED', $2)`,
+    [admin.id, `${id}:${provider}`]
+  );
+  res.json({ ok: true });
+}));
+
 // ---------- Admin: automation logs ----------
 router.get('/api/admin/automation', wrap(requireAdmin, async (_req, res) => {
   const runs = await many(
@@ -585,7 +652,6 @@ router.get('/api/admin/settings', wrap(requireAdmin, async (_req, res) => {
     opnsenseUsernameSet: !!s.opnsenseUsername,
     opnsensePasswordSet: !!s.opnsensePassword,
     timezone: s.timezone,
-    keybrProfileUrl: s.keybrProfileUrl,
     browserlessUrl: s.browserlessUrl,
   });
 }));
@@ -614,6 +680,74 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
   const adguard = new AdGuardClient();
   const opnsense = new OpnsenseClient();
   const [adguardOk, opnsenseOk] = await Promise.all([adguard.ping(), opnsense.ping()]);
+
+  // Desired rules straight from the DB — same function the sync pushes.
+  let desired = null as { rules: string[]; isBlocked: boolean; reason: string } | null;
+  try {
+    desired = await buildDesiredRules();
+  } catch (err) {
+    console.error('network-status: buildDesiredRules failed:', err);
+  }
+
+  // What AdGuard actually holds right now, so a failed/stale push is visible.
+  let liveRules: string[] | null = null;
+  let inSync: boolean | null = null;
+  if (desired !== null && adguardOk) {
+    try {
+      liveRules = await adguard.getUserRules();
+      const wanted = new Set(desired.rules);
+      const live = new Set(liveRules);
+      const missing = desired.rules.filter(r => !live.has(r));
+      const extra = liveRules.filter(r => !wanted.has(r));
+      inSync = missing.length === 0 && extra.length === 0;
+    } catch {
+      liveRules = null;
+      inSync = null;
+    }
+  }
+
+  // Per-group enforcement state (same logic ruleBuilder uses).
+  const groups = await many<{ id: string; name: string; adguard_ctag: string; force_blackout: boolean }>(
+    `SELECT id, name, adguard_ctag, force_blackout FROM device_groups ORDER BY name`
+  );
+  const groupStatus = [];
+  for (const g of groups) {
+    const redemption = await one<{ package_name: string; ends_at: Date }>(
+      `SELECT ap.name AS package_name, r.ends_at
+       FROM access_redemptions r
+       JOIN access_packages ap ON ap.id = r.package_id
+       WHERE r.group_id = $1 AND r.status = 'ACTIVE' AND r.ends_at > now()
+       ORDER BY r.ends_at DESC LIMIT 1`,
+      [g.id]
+    );
+    const bypass = await one<{ reason: string; ends_at: Date }>(
+      `SELECT mb.reason, mb.ends_at
+       FROM manual_bypass mb
+       WHERE mb.group_id = $1 AND mb.status = 'ACTIVE' AND mb.ends_at > now()
+       ORDER BY mb.ends_at DESC LIMIT 1`,
+      [g.id]
+    );
+    const blocked = g.force_blackout || (!redemption && !bypass);
+    let state: 'blocked' | 'pass' | 'bypass' | 'force';
+    let detail: string;
+    if (g.force_blackout) {
+      state = 'force';
+      detail = 'Force blackout override active';
+    } else if (redemption) {
+      state = 'pass';
+      detail = `${redemption.package_name} until ${new Date(redemption.ends_at).toLocaleTimeString()}`;
+    } else if (bypass) {
+      state = 'bypass';
+      detail = `Emergency: ${bypass.reason} until ${new Date(bypass.ends_at).toLocaleTimeString()}`;
+    } else {
+      state = 'blocked';
+      detail = 'No active pass or bypass — blackout';
+    }
+    groupStatus.push({ id: g.id, name: g.name, ctag: g.adguard_ctag, blocked, state, detail });
+  }
+  const anyBlocked = groupStatus.some(g => g.blocked);
+  const sync = getSyncStatus();
+
   const activeRedemptions = await many(
     `SELECT r.*, ap.name AS package_name, u.display_name AS user_name
      FROM access_redemptions r
@@ -626,7 +760,23 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
      FROM manual_bypass mb JOIN users u ON u.id = mb.requested_by
      WHERE mb.status = 'ACTIVE' AND mb.ends_at > now()`
   );
-  res.json({ adguardOk, opnsenseOk, activeRedemptions, activeBypasses });
+
+  res.json({
+    adguardOk,
+    opnsenseOk,
+    activeRedemptions,
+    activeBypasses,
+    enforcement: {
+      anyBlocked,
+      groupCount: groupStatus.length,
+      groups: groupStatus,
+      reason: desired?.reason ?? null,
+      inSync,
+      lastSyncOk: sync.ok,
+      lastSyncAt: sync.at,
+      lastSyncError: sync.error,
+    },
+  });
 }));
 
 export default router;

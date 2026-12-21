@@ -3,8 +3,10 @@
 Companion to `credit-economy.md`. All numbers below reference the seeded defaults there.
 
 ## 0. Auth & Roles
-- Single login page `/login` (username + password). Server decides redirect by role: `KID` → `/` (Raiden portal), `ADMIN` → `/admin` (console). No signup UI; admin creates kid accounts.
-- Session-based auth; kid portal is mobile/tablet-first, admin console is phone-friendly.
+- Pocket ID OIDC login (Authorization Code Flow + PKCE S256). No local password form or signup UI: unauthenticated app pages 302 to `/auth/login`, which starts Pocket ID authorization.
+- `/auth/callback` verifies state, nonce, PKCE verifier, ID-token signature/issuer/audience/expiry, and maps groups on login: admin group → `admin`, user group → `user`, neither → 403 error page. Failure pages show a retry button and never auto-redirect.
+- Session cookie is HttpOnly, Secure, SameSite=Lax, 30 days. `POST /auth/logout` clears it. Server-side role checks return 403 to `user` on every admin API route/mutation and `/admin` page.
+- Users are keyed by Pocket ID `sub` (`users.external_id`); `email`, `display_name` and role sync each login. Kid portal is mobile/tablet-first, admin console is phone-friendly.
 
 ## 1. Raiden Flow — built around "unlock internet"
 
@@ -19,7 +21,7 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 ### Earn (`/earn`)
 - Catalog cards sorted by credits-per-unit ("Top Earner" badge), each showing today's used/cap and remaining credits.
 - Manual submission form: work type, units/minutes, optional note → creates `PENDING` submission.
-- **Auto-Check button** → runs the checker (see §3), shows per-provider spinner (`Checking Keybr… Checking Khan Academy…`), then result cards: `+12 credits (Khan Fractions)`, `+8 credits (Keybr)` or friendly failure ("Couldn't check automatically — submit manually?").
+- **Auto-Check button** → runs the checker (see §3) using the user's linked accounts from `/admin/users` (e.g. the user's Keybr profile URL), shows per-provider spinner (`Checking Keybr… Checking Khan Academy…`), then result cards: `+12 credits (Khan Fractions)`, `+8 credits (Keybr)` or friendly failure ("Couldn't check automatically — submit manually?").
 
 ### Redeem / Unlock (`/store`) — Raiden-initiated unlock flow
 1. Store lists all packages from `access_packages` with exact credit cost, "fits your balance ✓/✗", and exact unlock→relock times.
@@ -33,9 +35,23 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 
 ## 2. Admin Flow (Parent Console)
 
+### Console navigation (all `/admin/*` pages)
+- Every admin page shares one layout: a **left sidebar** on desktop listing all pages (Overview, Calendar, Devices, Whitelist, Rules, Automation Logs, Users & Links, Settings) with the current page highlighted, plus a **Log out** button at the bottom.
+- On phones the sidebar collapses to a **Menu** button at the top; tapping it opens the same list as a dropdown, and it closes automatically after a page is chosen.
+- A **breadcrumb** (`Admin › <current page>`) sits above each page, with `Admin` linking back to the Overview.
+- Navigation is one click from any page — no browser back button needed to move between pages.
+
 ### Overview (`/admin`)
 - **Approval Queue**: pending submissions (manual + flagged auto) with one-click **Approve / Edit Credit & Approve / Reject (reason)**. Auto-approved work types skip this queue.
-- **Network Status**: AdGuard sync state, OPNsense connectivity, active unlock timers, last sync timestamp.
+- **Enforcement Status card** (top of page): a single glance answers "are we in blackout mode right now?"
+  - Headline line, green when unlocked and red when blocked:
+    - `BLOCKED MODE — raiden devices blacked out` (or `… — no device groups configured`) when every group is blocked.
+    - `UNLOCKED — raiden devices have internet` when at least one group has a live pass or bypass.
+  - One row per device group: group name, state chip (`Blocked` / `Unlocked by pass` / `Unlocked by emergency bypass`), and the reason (`force_blackout override` / `no active pass or bypass` / `Morning Block until 11:00` / `Emergency: online class until 21:45`).
+  - Sync footer: `Rules last pushed <time> ✓` or `Rules NOT pushed (<error>) — last push failed, AdGuard may be stale`.
+  - `Refresh` button re-pulls the status without reloading the page.
+  - This card is backed by `GET /api/admin/network-status`, which computes the desired rules from the DB (same function the sync pushes to AdGuard) **and** compares them with the rules AdGuard actually has right now.
+- **Network Status card**: AdGuard connectivity (`Connected`/`Unreachable`), OPNsense connectivity, active passes and emergency bypasses with their end times, last sync timestamp.
 - **Quick Override**: Grant 15m Bonus · Force Blackout Now · Emergency Unblock (see below).
 
 ### Day-Over-Day Calendar (`/admin/calendar`)
@@ -46,8 +62,16 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
   - Emergency unblocks and admin overrides applied.
 - This is the "how has he been doing" view — no charts needed for MVP, just the day cards.
 
+### Users & Linked Accounts (`/admin/users`)
+- Lists every user (admin + user) with username/email, display name, role, and last login.
+- Per user: card showing the user's linked external accounts (`provider`, optional `label`, clickable `url`, last updated) and a form to add or update one provider at a time.
+- Add/Update: pick or type a provider slug (suggestions: `keybr`, `khan_academy`), optional label, http(s) URL → `POST /api/admin/users/:id/links` (upsert by user+provider).
+- Remove: `DELETE /api/admin/users/:id/links/:provider`.
+- For Raiden the seeded `keybr` link is the profile the Keybr auto-checker reads; editing it here changes what "Check My Work (Auto)" inspects. If a user has no `keybr` link, the Keybr check fails with "No Keybr profile link configured for this user".
+- Link changes are written to `audit_logs` (`USER_LINK_UPDATED` / `USER_LINK_DELETED`).
+
 ### Devices (`/admin/devices`) · Whitelist (`/admin/whitelist`) · Rules (`/admin/rules`) · Automation Logs (`/admin/automation`) · Settings (`/admin/settings`)
-- As specified in `spec.md` §3.B, plus **Settings**: AdGuard Home base URL + API credential, OPNsense API credential, "Test connection" buttons, household timezone.
+- As specified in `spec.md` §3.B, plus **Settings**: AdGuard Home base URL + API credential, OPNsense API credential, "Test connection" buttons, household timezone. Per-user accounts/links (Keybr profile URL, etc.) live on `/admin/users`, not in Settings.
 
 ### Emergency Unblock Flow (admin-initiated, e.g. online class)
 1. Admin taps **Emergency Unblock** on `/admin`.
@@ -63,7 +87,7 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 | Provider | What the checker reads | Credit math | Idempotency |
 |---|---|---|---|
 | **Khan Academy** | Completed exercises **per course** (course = `work_types` row, `automation_key = khan_<course>`) | 2 credits/exercise × new completions since watermark | Per-course watermark; course A re-check never touches course B |
-| **Keybr** | Practice minutes logged since watermark (fall back to lesson count if minutes unavailable) | 1 credit/minute × delta | Single watermark; delta-only |
+| **Keybr** | Practice minutes on the **user's linked Keybr profile** (`user_links` where `user_id` = run user and `provider = 'keybr'`, edited at `/admin/users`) since watermark (fall back to lesson count if minutes unavailable) | 1 credit/minute × delta | Single watermark per work type keyed to the user; delta-only |
 
 - Run record (`automation_runs`): trigger (kid button / schedule), provider, stdout/summary JSON, credits calculated, errors.
 - Per `work_types.auto_approve`: true → auto-approve + ledger write; false → `PENDING` in admin queue.
@@ -88,3 +112,4 @@ Admin can add more course rows later via `/admin/rules`; the checker discovers c
 - `automation_runs` — run history for `/admin/automation`
 - `manual_bypass (id, group_id, reason, starts_at, ends_at, status)` — emergency unblock state machine
 - `credit_ledger.redemption_id` → real FK to `access_redemptions(id)`
+- `user_links (id, user_id, provider, label, url, created_at, updated_at)` with `UNIQUE (user_id, provider)` — per-user external accounts (e.g. Keybr profile); replaces the old household-wide `keybr.profile_url` setting

@@ -37,7 +37,6 @@ export default function AdminSettings() {
     { key: 'opnsense.username', label: 'OPNsense Username', secret: true, set: settings.opnsenseUsernameSet },
     { key: 'opnsense.password', label: 'OPNsense Password', secret: true, set: settings.opnsensePasswordSet },
     { key: 'timezone', label: 'Household Timezone', secret: false, value: settings.timezone },
-    { key: 'keybr.profile_url', label: 'Keybr Profile URL', secret: false, value: settings.keybrProfileUrl },
     { key: 'browserless.url', label: 'Browserless WSS URL', secret: false, value: settings.browserlessUrl },
   ];
 

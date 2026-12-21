@@ -1,12 +1,12 @@
 /**
- * Seed script — idempotent. Seeds users, device group/devices, whitelist,
- * work types, access packages, and default settings from
- * specs/credit-economy.md.
+ * Seed script — idempotent. Seeds device group/devices, whitelist, work types,
+ * access packages, and default settings from specs/credit-economy.md.
  *
- * Credentials come from env (never committed):
- *   ADMIN_USERNAME / ADMIN_PASSWORD
- *   KID_USERNAME   / KID_PASSWORD
+ * Users are provisioned by Pocket ID OIDC login (no local passwords). An
+ * existing legacy user matching KID_USERNAME gets the default Keybr link;
+ * a fresh database simply has no users until the first OIDC sign-in.
  */
+import './env.js';
 import { pool, query } from './pool.js';
 
 const ADGUARD_URL = process.env.ADGUARD_URL ?? 'http://10.22.33.2';
@@ -20,43 +20,25 @@ const ADGUARD_PASS = process.env.ADGUARD_PASSWORD ?? '';
 const OPNSENSE_USER = process.env.OPNSENSE_USERNAME ?? '';
 const OPNSENSE_PASS = process.env.OPNSENSE_PASSWORD ?? '';
 
-async function upsertUser(username: string, displayName: string, role: string, password: string) {
-  const bcrypt = await import('bcryptjs');
-  const hashed = await bcrypt.default.hash(password, 12);
-  const existing = await query<{ id: string }>(
-    `SELECT id FROM users WHERE username = $1`,
-    [username]
-  );
-  if ((existing.rowCount ?? 0) > 0) {
-    await query(
-      `UPDATE users SET display_name = $1 WHERE username = $2`,
-      [displayName, username]
-    );
-    return;
-  }
-  await query(
-    `INSERT INTO users (username, display_name, role, password_hash)
-     VALUES ($1, $2, $3, $4)`,
-    [username, displayName, role, hashed]
-  );
-}
-
 async function seed() {
   await query(`BEGIN`);
 
-  // --- Users -------------------------------------------------------------
-  await upsertUser(
-    process.env.ADMIN_USERNAME ?? 'admin',
-    process.env.ADMIN_DISPLAY ?? 'Parent',
-    'ADMIN',
-    process.env.ADMIN_PASSWORD ?? 'change-me-admin'
+  // --- Per-user linked accounts -------------------------------------------
+  // The Keybr auto-checker reads the keybr link of the user it runs for,
+  // not a global setting. If a legacy seeded user exists, attach the default
+  // link once; admin edits at /admin/users are preserved across re-seeds.
+  const kid = await query<{ id: string }>(
+    `SELECT id FROM users WHERE username = $1`,
+    [process.env.KID_USERNAME ?? 'raiden']
   );
-  await upsertUser(
-    process.env.KID_USERNAME ?? 'raiden',
-    process.env.KID_DISPLAY ?? 'Raiden',
-    'KID',
-    process.env.KID_PASSWORD ?? 'change-me-kid'
-  );
+  if (kid.rows[0]) {
+    await query(
+      `INSERT INTO user_links (user_id, provider, label, url)
+       VALUES ($1, 'keybr', 'Keybr profile', $2)
+       ON CONFLICT (user_id, provider) DO NOTHING`,
+      [kid.rows[0].id, KEYBR_PROFILE_URL]
+    );
+  }
 
   // --- Device group + devices --------------------------------------------
   const group = await query<{ id: string }>(
@@ -161,7 +143,6 @@ async function seed() {
     ['opnsense.username', OPNSENSE_USER, true],
     ['opnsense.password', OPNSENSE_PASS, true],
     ['timezone', TZ, false],
-    ['keybr.profile_url', KEYBR_PROFILE_URL, false],
     ['browserless.url', BROWSERLESS_URL, false],
   ];
   for (const [key, value, secret] of settings) {
@@ -175,6 +156,8 @@ async function seed() {
       [key, value, secret]
     );
   }
+  // Keybr profile is a per-user link now (user_links); drop the legacy key.
+  await query(`DELETE FROM settings WHERE key = 'keybr.profile_url'`);
 
   await query(`COMMIT`);
   console.log('Seed complete.');

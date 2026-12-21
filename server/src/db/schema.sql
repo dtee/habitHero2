@@ -7,10 +7,11 @@
 -- 1. Users & Auth -------------------------------------------------
 CREATE TABLE users (
     id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    username      TEXT UNIQUE NOT NULL,
-    display_name  TEXT NOT NULL,
-    role          TEXT NOT NULL CHECK (role IN ('ADMIN','KID')),
-    password_hash TEXT NOT NULL,
+    external_id   TEXT UNIQUE NOT NULL,                 -- Pocket ID immutable sub claim
+    username      TEXT UNIQUE,                          -- optional display handle
+    email         TEXT,                                 -- synced from OIDC on every login
+    display_name  TEXT NOT NULL,                        -- synced from OIDC name claim
+    role          TEXT NOT NULL CHECK (role IN ('admin','user')),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_login_at TIMESTAMPTZ
 );
@@ -213,3 +214,18 @@ CREATE TABLE audit_logs (
     detail_json JSONB,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 14. User Links (external accounts associated with a user) --------
+-- Per-user links used by automated checkers and for quick reference,
+-- e.g. provider='keybr', url='https://www.keybr.com/profile/...'.
+CREATE TABLE user_links (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider   TEXT NOT NULL,              -- short slug, e.g. 'keybr', 'khan_academy'
+    label      TEXT,
+    url        TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_id, provider)
+);
+CREATE INDEX idx_user_links_user ON user_links (user_id);

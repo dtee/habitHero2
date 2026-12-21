@@ -10,6 +10,13 @@ export default function AdminOverview() {
   const [bypassReason, setBypassReason] = useState('');
   const [message, setMessage] = useState('');
 
+  const refreshNetwork = async () => {
+    try {
+      const res = await getNetworkStatus();
+      setNetwork(res);
+    } catch (err: any) { setMessage(`Error: ${err.message}`); }
+  };
+
   useEffect(() => {
     getSubmissions().then(res => setSubmissions(res.submissions)).catch(console.error);
     getNetworkStatus().then(setNetwork).catch(console.error);
@@ -46,9 +53,69 @@ export default function AdminOverview() {
 
   return (
     <div className="max-w-3xl mx-auto p-4 space-y-4">
-      <div className="flex justify-between items-center">
-        <h1 className="text-2xl font-bold">Parent Console</h1>
-        <Link to="/admin/calendar" className="btn btn-secondary">Calendar</Link>
+      <h1 className="text-2xl font-bold">Parent Console</h1>
+
+      {/* Enforcement Status — are we in blackout mode right now? */}
+      <div className="card">
+        <div className="flex justify-between items-center mb-2">
+          <h2 className="text-lg font-bold">Enforcement Status</h2>
+          <button onClick={refreshNetwork} className="btn btn-secondary text-xs">Refresh</button>
+        </div>
+        {!network?.enforcement ? (
+          <p className="text-sm text-gray-500">Loading…</p>
+        ) : network.enforcement.anyBlocked ? (
+          <p className="text-lg font-bold text-red-700">
+            🔒 BLOCKED MODE —{' '}
+            {network.enforcement.groupCount === 0
+              ? 'no device groups configured'
+              : network.enforcement.groups.map((g: any) => g.name).join(', ')}{' '}
+            {network.enforcement.anyBlocked ? '' : ''}
+          </p>
+        ) : network.enforcement.groupCount === 0 ? (
+          <p className="text-lg font-bold text-yellow-700">⚠️ No device groups configured</p>
+        ) : (
+          <p className="text-lg font-bold text-green-700">🌐 UNLOCKED — internet open for at least one group</p>
+        )}
+        {network?.enforcement?.groups?.length > 0 && (
+          <ul className="text-sm mt-2 space-y-1">
+            {network.enforcement.groups.map((g: any) => (
+              <li key={g.id} className="flex justify-between gap-2">
+                <span className="font-medium">{g.name}</span>
+                <span className={`text-xs px-2 py-0.5 rounded shrink-0 ${
+                  g.state === 'pass' ? 'bg-green-100 text-green-800'
+                  : g.state === 'bypass' ? 'bg-yellow-100 text-yellow-800'
+                  : g.state === 'force' ? 'bg-red-100 text-red-800'
+                  : 'bg-red-100 text-red-800'
+                }`}>
+                  {g.state === 'pass' ? 'Unlocked (pass)'
+                    : g.state === 'bypass' ? 'Unlocked (bypass)'
+                    : g.state === 'force' ? 'Force blackout'
+                    : 'Blocked'}
+                </span>
+                <span className="text-xs text-gray-500 text-right max-w-[50%]">{g.detail}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="text-xs mt-2">
+          {network?.enforcement?.lastSyncAt ? (
+            network.enforcement.lastSyncOk ? (
+              <span className="text-green-600">Rules last pushed {new Date(network.enforcement.lastSyncAt).toLocaleString()} ✓</span>
+            ) : (
+              <span className="text-red-600">Rules NOT pushed — {network.enforcement.lastSyncError} (AdGuard may be stale)</span>
+            )
+          ) : (
+            <span className="text-gray-500">No sync has run yet in this server process.</span>
+          )}
+          {' · '}
+          {network?.enforcement?.inSync === true ? (
+            <span className="text-green-600">AdGuard rules match desired state</span>
+          ) : network?.enforcement?.inSync === false ? (
+            <span className="text-red-600">AdGuard rules drifted from desired state — run Sync or check AdGuard</span>
+          ) : (
+            <span className="text-gray-500">Drift check unavailable</span>
+          )}
+        </p>
       </div>
 
       {/* Network Status */}
@@ -116,6 +183,7 @@ export default function AdminOverview() {
           <Link to="/admin/devices" className="btn btn-secondary">Devices</Link>
           <Link to="/admin/automation" className="btn btn-secondary">Automation Logs</Link>
           <Link to="/admin/settings" className="btn btn-secondary">Settings</Link>
+          <Link to="/admin/users" className="btn btn-secondary">Users &amp; Links</Link>
         </div>
       </div>
 

@@ -50,13 +50,20 @@ export async function runAutoCheck(userId: string, trigger: 'KID_BUTTON' | 'SCHE
 
   // --- Keybr ---
   const keybrTypes = workTypes.filter((w) => w.automation_key === 'keybr');
+  const keybrLink = keybrTypes.length > 0
+    ? await one<{ url: string }>(
+        `SELECT url FROM user_links WHERE user_id = $1 AND provider = 'keybr'`,
+        [userId]
+      )
+    : undefined;
   for (const wt of keybrTypes) {
     try {
+      if (!keybrLink?.url) throw new Error('No Keybr profile link configured for this user');
       const wm = await one<{ last_synced_at: Date; last_counter: number; synced_day: string }>(
         `SELECT last_synced_at, last_counter, synced_day FROM provider_watermarks WHERE work_type_id = $1`,
         [wt.id]
       );
-      const crawler = new KeybrCrawler(settings.keybrProfileUrl);
+      const crawler = new KeybrCrawler(keybrLink.url);
       const currentSeconds = await crawler.getTodaySeconds();
       const today = new Date().toISOString().slice(0, 10);
       // Midnight guard: if synced_day != today, reset counter (Keybr resets daily)

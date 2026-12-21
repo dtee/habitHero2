@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { getMe } from '../api';
+import { getMe, logout } from '../api';
 
 interface MeData {
   user: { displayName: string; role: string };
@@ -32,6 +32,15 @@ export default function KidHome() {
   const [data, setData] = useState<MeData | null>(null);
   const [error, setError] = useState('');
 
+  const handleLogout = async () => {
+    try {
+      await logout();
+    } catch {
+      /* ignore — session is gone either way */
+    }
+    window.location.assign('/');
+  };
+
   useEffect(() => {
     const fetch = async () => {
       try {
@@ -54,6 +63,13 @@ export default function KidHome() {
 
   return (
     <div className="max-w-2xl mx-auto p-4 space-y-4">
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="text-lg font-bold text-gray-800">Habit Hero</p>
+          <p className="text-xs text-gray-500">Hi, {data.user.displayName}</p>
+        </div>
+        <button onClick={handleLogout} className="btn btn-secondary text-sm">Log out</button>
+      </div>
       {/* Internet Status Banner */}
       <div className={`card ${isUnlocked || isBypassed ? 'border-green-400 bg-green-50' : 'border-red-400 bg-red-50'}`}>
         {isUnlocked ? (

@@ -39,7 +39,6 @@ export interface AppSettings {
   opnsenseUsername: string;
   opnsensePassword: string;
   timezone: string;
-  keybrProfileUrl: string;
   browserlessUrl: string;
 }
 
@@ -59,7 +58,6 @@ export async function getSettings(): Promise<AppSettings> {
     opnsenseUsername: map['opnsense.username'] ?? '',
     opnsensePassword: map['opnsense.password'] ?? '',
     timezone: map['timezone'] ?? 'America/Los_Angeles',
-    keybrProfileUrl: map['keybr.profile_url'] ?? '',
     browserlessUrl: map['browserless.url'] ?? '',
   };
 }
