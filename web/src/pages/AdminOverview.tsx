@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { getSubmissions, approveSubmission, rejectSubmission, getNetworkStatus, createBypass } from '../api';
+import { getSubmissions, approveSubmission, rejectSubmission, getNetworkStatus, createBypass, getDevices, forceBlackout, syncAdguard } from '../api';
 
 export default function AdminOverview() {
   const [submissions, setSubmissions] = useState<any[]>([]);
@@ -8,7 +8,12 @@ export default function AdminOverview() {
   const [bypassModal, setBypassModal] = useState(false);
   const [bypassMinutes, setBypassMinutes] = useState(30);
   const [bypassReason, setBypassReason] = useState('');
+  const [bypassError, setBypassError] = useState('');
+  const [forceBusy, setForceBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
   const [message, setMessage] = useState('');
+
+  const anyForce = network?.enforcement?.groups?.some((g: any) => g.state === 'force') ?? false;
 
   const refreshNetwork = async () => {
     try {
@@ -39,16 +44,46 @@ export default function AdminOverview() {
   };
 
   const handleBypass = async () => {
+    setBypassError('');
     try {
-      const groups = await fetch('/api/admin/devices').then(r => r.json());
-      const groupId = groups.devices?.[0]?.group_id;
-      if (!groupId) { setMessage('No device group found'); return; }
+      const devices = await getDevices();
+      const groupId = devices.devices?.[0]?.group_id;
+      if (!groupId) { setBypassError('No device group found'); return; }
+      const fresh = await getNetworkStatus();
+      const targetGroup = fresh.enforcement?.groups?.find((g: any) => g.id === groupId);
+      if (targetGroup?.state === 'force') {
+        await forceBlackout(false, groupId);
+      }
       const res = await createBypass(groupId, bypassMinutes, bypassReason);
       setMessage(`Emergency bypass active until ${new Date(res.endsAt).toLocaleTimeString()}`);
       setBypassModal(false);
       setBypassReason('');
+      setBypassError('');
       getNetworkStatus().then(setNetwork);
+    } catch (err: any) { setBypassError(err.message); }
+  };
+
+  const handleForceBlackout = async () => {
+    const nextEnabled = !anyForce;
+    setForceBusy(true);
+    try {
+      await forceBlackout(nextEnabled);
+      const res = await getNetworkStatus();
+      setNetwork(res);
+      setMessage(nextEnabled ? 'Force blackout ON — all groups blocked.' : 'Force blackout cleared.');
     } catch (err: any) { setMessage(err.message); }
+    finally { setForceBusy(false); }
+  };
+
+  const handleSyncAdguard = async () => {
+    setSyncBusy(true);
+    try {
+      await syncAdguard();
+      const res = await getNetworkStatus();
+      setNetwork(res);
+      setMessage('Rules pushed to AdGuard.');
+    } catch (err: any) { setMessage(err.message); }
+    finally { setSyncBusy(false); }
   };
 
   return (
@@ -59,7 +94,10 @@ export default function AdminOverview() {
       <div className="card">
         <div className="flex justify-between items-center mb-2">
           <h2 className="text-lg font-bold">Enforcement Status</h2>
-          <button onClick={refreshNetwork} className="btn btn-secondary text-xs">Refresh</button>
+          <div className="flex gap-2">
+            <button onClick={handleSyncAdguard} disabled={syncBusy} className="btn btn-secondary text-xs">Sync to AdGuard Now</button>
+            <button onClick={refreshNetwork} className="btn btn-secondary text-xs">Refresh</button>
+          </div>
         </div>
         {!network?.enforcement ? (
           <p className="text-sm text-gray-500">Loading…</p>
@@ -111,7 +149,7 @@ export default function AdminOverview() {
           {network?.enforcement?.inSync === true ? (
             <span className="text-green-600">AdGuard rules match desired state</span>
           ) : network?.enforcement?.inSync === false ? (
-            <span className="text-red-600">AdGuard rules drifted from desired state — run Sync or check AdGuard</span>
+            <span className="text-red-600">AdGuard rules drifted from desired state — press Sync to AdGuard Now or check AdGuard</span>
           ) : (
             <span className="text-gray-500">Drift check unavailable</span>
           )}
@@ -177,7 +215,14 @@ export default function AdminOverview() {
       <div className="card">
         <h2 className="text-lg font-bold mb-2">Quick Actions</h2>
         <div className="flex gap-2 flex-wrap">
-          <button onClick={() => setBypassModal(true)} className="btn btn-secondary">Emergency Unblock</button>
+          <button
+            onClick={handleForceBlackout}
+            disabled={forceBusy}
+            className={`btn ${anyForce ? 'btn-secondary' : 'btn-danger'}`}
+          >
+            {anyForce ? 'Clear Force Blackout' : 'Force Blackout Now'}
+          </button>
+          <button onClick={() => { setBypassError(''); setBypassModal(true); }} className="btn btn-secondary">Emergency Unblock</button>
           <Link to="/admin/rules" className="btn btn-secondary">Manage Rules</Link>
           <Link to="/admin/whitelist" className="btn btn-secondary">Whitelist</Link>
           <Link to="/admin/devices" className="btn btn-secondary">Devices</Link>
@@ -191,25 +236,39 @@ export default function AdminOverview() {
 
       {/* Bypass Modal */}
       {bypassModal && (
-        <div className="card border-yellow-400 bg-yellow-50">
-          <h3 className="font-bold mb-2">Emergency Unblock</h3>
-          <div className="space-y-2">
-            <select value={bypassMinutes} onChange={e => setBypassMinutes(Number(e.target.value))} className="w-full border rounded-lg px-3 py-2">
-              <option value={15}>15 minutes</option>
-              <option value={30}>30 minutes</option>
-              <option value={60}>1 hour</option>
-            </select>
-            <input
-              type="text"
-              value={bypassReason}
-              onChange={e => setBypassReason(e.target.value)}
-              placeholder="Reason (required, e.g. online class)"
-              className="w-full border rounded-lg px-3 py-2"
-              required
-            />
-            <div className="flex gap-2">
-              <button onClick={handleBypass} disabled={!bypassReason} className="btn btn-primary flex-1">Activate</button>
-              <button onClick={() => setBypassModal(false)} className="btn btn-secondary flex-1">Cancel</button>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bypass-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        >
+          <div className="card border-yellow-400 bg-yellow-50 w-full max-w-md max-h-[90vh] overflow-y-auto">
+            <h3 id="bypass-modal-title" className="font-bold mb-2">Emergency Unblock</h3>
+            <div className="space-y-2">
+              {anyForce && (
+                <p className="text-xs text-red-700 bg-red-100 rounded-lg px-2 py-1">
+                  Force blackout is active — activating Emergency Unblock will clear it for this group.
+                </p>
+              )}
+              <select value={bypassMinutes} onChange={e => setBypassMinutes(Number(e.target.value))} className="w-full border rounded-lg px-3 py-2">
+                <option value={15}>15 minutes</option>
+                <option value={30}>30 minutes</option>
+                <option value={60}>1 hour</option>
+              </select>
+              <input
+                type="text"
+                value={bypassReason}
+                onChange={e => setBypassReason(e.target.value)}
+                placeholder="Reason (required, e.g. online class)"
+                className="w-full border rounded-lg px-3 py-2"
+                required
+                autoFocus
+              />
+              {bypassError && <p role="alert" className="text-sm text-red-600 font-medium">{bypassError}</p>}
+              <div className="flex gap-2">
+                <button onClick={handleBypass} disabled={!bypassReason} className="btn btn-primary flex-1">Activate</button>
+                <button onClick={() => { setBypassError(''); setBypassModal(false); }} className="btn btn-secondary flex-1">Cancel</button>
+              </div>
             </div>
           </div>
         </div>

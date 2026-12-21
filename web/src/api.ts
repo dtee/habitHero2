@@ -95,6 +95,13 @@ export async function createBypass(groupId: string, minutes: number, reason: str
   });
 }
 
+export async function forceBlackout(enabled: boolean, groupId?: string) {
+  return api('/api/admin/force-blackout', {
+    method: 'POST',
+    body: JSON.stringify(groupId ? { groupId, enabled } : { enabled }),
+  });
+}
+
 export async function getWhitelist() {
   return api('/api/admin/whitelist');
 }
@@ -158,12 +165,19 @@ export async function saveSetting(key: string, value: string, isSecret: boolean)
   });
 }
 
-export async function testConnections() {
-  return api('/api/admin/settings/test', { method: 'POST' });
+export async function testConnections(overrides: Record<string, string> = {}) {
+  return api('/api/admin/settings/test', {
+    method: 'POST',
+    body: JSON.stringify(overrides),
+  });
 }
 
 export async function getNetworkStatus() {
   return api('/api/admin/network-status');
+}
+
+export async function syncAdguard() {
+  return api('/api/admin/sync', { method: 'POST' });
 }
 
 // Admin: users & per-user linked accounts (e.g. Keybr profile)

@@ -27,6 +27,7 @@ process.on('unhandledRejection', (reason) => {
 
 const app = express();
 const PORT = Number(process.env.PORT ?? 3000);
+const HOST = process.env.HOST ?? '0.0.0.0';
 
 // Behind a TLS-terminating reverse proxy (https://habithero.home.toptee.win),
 // trust X-Forwarded-Proto so Secure session cookies are set correctly.
@@ -112,8 +113,8 @@ if (process.env.NODE_ENV === 'production') {
 // the 30s scheduler retries every tick, and Docker restart policies would
 // otherwise crash-loop.
 async function main() {
-  app.listen(PORT, () => {
-    console.log(`Habit Hero server listening on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Habit Hero server listening on ${HOST}:${PORT}`);
   });
   startScheduler();
 

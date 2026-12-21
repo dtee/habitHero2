@@ -8,7 +8,7 @@ import { getBalance, getLifetime, appendLedger, computeCredits } from '../servic
 import { query, one, many } from '../db/pool.js';
 import { AdGuardClient } from '../services/adguard.js';
 import { OpnsenseClient } from '../services/opnsense.js';
-import { getSettings, updateSetting } from '../services/settings.js';
+import { getSettings, updateSetting, type AppSettings } from '../services/settings.js';
 import { normalizeProvider, normalizeLabel, normalizeLinkUrl } from '../services/userLinks.js';
 import { runAutoCheck } from '../crawlers/runner.js';
 import { syncEnforcement, getSyncStatus } from '../enforcement/sync.js';
@@ -669,10 +669,31 @@ router.post('/api/admin/settings', wrap(requireAdmin, async (req, res) => {
 }));
 
 router.post('/api/admin/settings/test', wrap(requireAdmin, async (_req, res) => {
+  const body = (_req.body ?? {}) as Record<string, unknown>;
+  const overrides: Partial<AppSettings> = {};
+  const keys = [
+    'adguardUrl', 'adguardUsername', 'adguardPassword',
+    'opnsenseUrl', 'opnsenseUsername', 'opnsensePassword',
+  ] as const;
+  for (const key of keys) {
+    if (typeof body[key] === 'string') overrides[key] = body[key] as string;
+  }
   const adguard = new AdGuardClient();
   const opnsense = new OpnsenseClient();
-  const [adguardOk, opnsenseOk] = await Promise.all([adguard.ping(), opnsense.ping()]);
+  const [adguardOk, opnsenseOk] = await Promise.all([
+    adguard.ping(overrides),
+    opnsense.ping(overrides),
+  ]);
   res.json({ adguardOk, opnsenseOk });
+}));
+
+// ---------- Admin: push desired rules to AdGuard ----------
+router.post('/api/admin/sync', wrap(requireAdmin, async (_req, res) => {
+  const result = await syncEnforcement();
+  if (!result.ok) {
+    return res.status(502).json({ ok: false, error: result.error ?? 'AdGuard sync failed' });
+  }
+  res.json({ ok: true, status: getSyncStatus() });
 }));
 
 // ---------- Admin: network status ----------

@@ -9,8 +9,8 @@
 import './env.js';
 import { pool, query } from './pool.js';
 
-const ADGUARD_URL = process.env.ADGUARD_URL ?? 'http://10.22.33.2';
-const OPNSENSE_URL = process.env.OPNSENSE_URL ?? 'http://10.22.33.1';
+const ADGUARD_URL = process.env.ADGUARD_URL ?? 'https://adguard.toptee.win/';
+const OPNSENSE_URL = process.env.OPNSENSE_URL ?? 'https://opnsense.toptee.win/';
 const TZ = process.env.HH_TIMEZONE ?? 'America/Los_Angeles';
 const KEYBR_PROFILE_URL =
   process.env.KEYBR_PROFILE_URL ?? 'https://www.keybr.com/profile/v28cjh9';

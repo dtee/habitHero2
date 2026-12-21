@@ -15,6 +15,11 @@ export default function AdminSettings() {
     try {
       await saveSetting(key, value, isSecret);
       setMessage(`Saved ${key}`);
+      setEditing(prev => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
       getSettings().then(setSettings);
     } catch (err: any) { setMessage(err.message); }
   };
@@ -22,8 +27,23 @@ export default function AdminSettings() {
   const handleTest = async () => {
     setTestResult('Testing...');
     try {
-      const res = await testConnections();
-      setTestResult(`AdGuard: ${res.adguardOk ? 'OK' : 'FAIL'} · OPNsense: ${res.opnsenseOk ? 'OK' : 'FAIL'}`);
+      const keyMap: Record<string, string> = {
+        'adguard.url': 'adguardUrl',
+        'adguard.username': 'adguardUsername',
+        'adguard.password': 'adguardPassword',
+        'opnsense.url': 'opnsenseUrl',
+        'opnsense.username': 'opnsenseUsername',
+        'opnsense.password': 'opnsensePassword',
+      };
+      const overrides: Record<string, string> = {};
+      for (const [field, value] of Object.entries(editing)) {
+        if (keyMap[field]) overrides[keyMap[field]] = value;
+      }
+      const res = await testConnections(overrides);
+      const unsavedNote = Object.keys(overrides).length > 0
+        ? ' (tested unsaved values — click Save on each field to keep them)'
+        : '';
+      setTestResult(`AdGuard: ${res.adguardOk ? 'OK' : 'FAIL'} · OPNsense: ${res.opnsenseOk ? 'OK' : 'FAIL'}${unsavedNote}`);
     } catch (err: any) { setTestResult(`Error: ${err.message}`); }
   };
 
@@ -34,8 +54,8 @@ export default function AdminSettings() {
     { key: 'adguard.username', label: 'AdGuard Username', secret: true, set: settings.adguardUsernameSet },
     { key: 'adguard.password', label: 'AdGuard Password', secret: true, set: settings.adguardPasswordSet },
     { key: 'opnsense.url', label: 'OPNsense URL', secret: false, value: settings.opnsenseUrl },
-    { key: 'opnsense.username', label: 'OPNsense Username', secret: true, set: settings.opnsenseUsernameSet },
-    { key: 'opnsense.password', label: 'OPNsense Password', secret: true, set: settings.opnsensePasswordSet },
+    { key: 'opnsense.username', label: 'OPNsense API Key', secret: true, set: settings.opnsenseUsernameSet },
+    { key: 'opnsense.password', label: 'OPNsense API Secret', secret: true, set: settings.opnsensePasswordSet },
     { key: 'timezone', label: 'Household Timezone', secret: false, value: settings.timezone },
     { key: 'browserless.url', label: 'Browserless WSS URL', secret: false, value: settings.browserlessUrl },
   ];
@@ -60,9 +80,9 @@ export default function AdminSettings() {
               <div className="flex gap-2">
                 <input
                   type={f.secret ? 'password' : 'text'}
-                  value={editing[f.key] ?? (f.value ?? (f.set ? '••••••••' : ''))}
+                  value={editing[f.key] ?? (f.secret ? '' : (f.value ?? ''))}
                   onChange={e => setEditing(prev => ({ ...prev, [f.key]: e.target.value }))}
-                  placeholder={f.secret ? (f.set ? 'Set (leave blank to keep)' : 'Enter value') : 'Enter value'}
+                  placeholder={f.secret ? (f.set ? 'Set — type to replace' : 'Enter value') : 'Enter value'}
                   className="flex-1 border rounded-lg px-3 py-2"
                 />
                 <button

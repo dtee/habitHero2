@@ -8,7 +8,10 @@
  * Rules: built by ruleBuilder (see enforcement/ruleBuilder.ts).
  */
 import axios from 'axios';
-import { getSettings } from './settings.js';
+import { getSettings, type AppSettings } from './settings.js';
+import { normalizeAdGuardBaseUrl } from './integrationUrls.js';
+
+const REQUEST_TIMEOUT_MS = 8000;
 
 export class AdGuardClient {
   private baseUrl = '';
@@ -16,9 +19,9 @@ export class AdGuardClient {
   private password = '';
   private authHeader = '';
 
-  async init(): Promise<void> {
-    const s = await getSettings();
-    this.baseUrl = s.adguardUrl.replace(/\/control\/?$/, '');
+  async init(overrides: Partial<AppSettings> = {}): Promise<void> {
+    const s = { ...(await getSettings()), ...overrides };
+    this.baseUrl = normalizeAdGuardBaseUrl(s.adguardUrl);
     this.username = s.adguardUsername;
     this.password = s.adguardPassword;
     this.authHeader = `Basic ${Buffer.from(`${this.username}:${this.password}`).toString('base64')}`;
@@ -28,6 +31,7 @@ export class AdGuardClient {
     await this.init();
     const res = await axios.get(`${this.baseUrl}/control/filtering/status`, {
       headers: { Authorization: this.authHeader },
+      timeout: REQUEST_TIMEOUT_MS,
     });
     return res.data?.user_rules ?? [];
   }
@@ -42,15 +46,17 @@ export class AdGuardClient {
           'Content-Type': 'application/json',
           Authorization: this.authHeader,
         },
+        timeout: REQUEST_TIMEOUT_MS,
       }
     );
   }
 
-  async ping(): Promise<boolean> {
+  async ping(overrides: Partial<AppSettings> = {}): Promise<boolean> {
     try {
-      await this.init();
+      await this.init(overrides);
       await axios.get(`${this.baseUrl}/control/status`, {
         headers: { Authorization: this.authHeader },
+        timeout: REQUEST_TIMEOUT_MS,
       });
       return true;
     } catch {
