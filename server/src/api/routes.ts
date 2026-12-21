@@ -8,8 +8,15 @@ import { getBalance, getLifetime, appendLedger, computeCredits } from '../servic
 import { query, one, many } from '../db/pool.js';
 import { AdGuardClient } from '../services/adguard.js';
 import { OpnsenseClient } from '../services/opnsense.js';
-import { getSettings, updateSetting, type AppSettings } from '../services/settings.js';
-import { normalizeProvider, normalizeLabel, normalizeLinkUrl } from '../services/userLinks.js';
+import { getSettings, updateSetting, encryptSecret, type AppSettings } from '../services/settings.js';
+import {
+  normalizeProvider,
+  normalizeLabel,
+  normalizeIdentifier,
+  normalizeSecretForProvider,
+  sanitizeAccount,
+  type UserAccountRow,
+} from '../services/userAccounts.js';
 import { runAutoCheck } from '../crawlers/runner.js';
 import { syncEnforcement, getSyncStatus } from '../enforcement/sync.js';
 import { buildDesiredRules } from '../enforcement/ruleBuilder.js';
@@ -83,12 +90,12 @@ router.get('/api/me', wrap(requireAuth, async (req, res) => {
     [user.id]
   );
 
-  const bypass = await one<{ ends_at: Date; reason: string }>(
+  const bypass = await one<{ ends_at: Date | null; reason: string }>(
     `SELECT mb.ends_at, mb.reason
      FROM manual_bypass mb
      JOIN device_groups dg ON dg.id = mb.group_id
-     WHERE mb.status = 'ACTIVE' AND mb.ends_at > now()
-     ORDER BY mb.ends_at DESC LIMIT 1`,
+     WHERE mb.status = 'ACTIVE' AND (mb.ends_at IS NULL OR mb.ends_at > now())
+     ORDER BY mb.ends_at DESC NULLS FIRST LIMIT 1`,
     []
   );
 
@@ -416,11 +423,15 @@ router.post('/api/admin/overrides', wrap(requireAdmin, async (req, res) => {
 // ---------- Admin: emergency bypass ----------
 router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
-  const { groupId, minutes, reason } = req.body ?? {};
-  if (!groupId || !minutes || !reason) return res.status(400).json({ error: 'groupId, minutes, and reason required' });
+  const { groupId, minutes: rawMinutes, forever: rawForever, reason } = req.body ?? {};
+  const forever = rawForever === true || rawMinutes === null || rawMinutes === 'forever';
+  const minutes = forever ? null : Number(rawMinutes);
+  if (!groupId || !reason || (!forever && (!Number.isFinite(minutes) || (minutes as number) <= 0))) {
+    return res.status(400).json({ error: 'groupId, positive minutes (or forever), and reason required' });
+  }
   const group = await one<{ id: string }>(`SELECT id FROM device_groups WHERE id = $1`, [groupId]);
   if (!group) return res.status(404).json({ error: 'group not found' });
-  const endsAt = new Date(Date.now() + Number(minutes) * 60_000);
+  const endsAt = forever ? null : new Date(Date.now() + (minutes as number) * 60_000);
   const bypass = await query<{ id: string }>(
     `INSERT INTO manual_bypass (group_id, requested_by, reason, starts_at, ends_at, status)
      VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
@@ -428,10 +439,10 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
   );
   await query(
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'BYPASS_CREATED', $2, $3)`,
-    [admin.id, bypass.rows[0].id, JSON.stringify({ minutes, reason })]
+    [admin.id, bypass.rows[0].id, JSON.stringify({ minutes, forever, reason })]
   );
   await syncEnforcement();
-  res.json({ ok: true, bypassId: bypass.rows[0].id, endsAt });
+  res.json({ ok: true, bypassId: bypass.rows[0].id, endsAt, forever });
 }));
 
 // ---------- Admin: force blackout (kill-switch, spec.md §3.B.1) ----------
@@ -560,8 +571,9 @@ router.get('/api/admin/users', wrap(requireAdmin, async (_req, res) => {
     `SELECT id, external_id, username, email, display_name, role, created_at, last_login_at
      FROM users ORDER BY role DESC, username`
   );
-  const links = await many<{ id: string; user_id: string; provider: string; label: string | null; url: string; updated_at: Date }>(
-    `SELECT id, user_id, provider, label, url, updated_at FROM user_links ORDER BY provider`
+  const accounts = await many<UserAccountRow>(
+    `SELECT id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at
+     FROM user_accounts ORDER BY provider, created_at`
   );
   res.json({
     users: users.map((u) => ({
@@ -573,61 +585,118 @@ router.get('/api/admin/users', wrap(requireAdmin, async (_req, res) => {
       role: u.role,
       createdAt: u.created_at,
       lastLoginAt: u.last_login_at,
-      links: links
-        .filter((l) => l.user_id === u.id)
-        .map((l) => ({ id: l.id, provider: l.provider, label: l.label, url: l.url, updatedAt: l.updated_at })),
+      accounts: accounts
+        .filter((a) => a.user_id === u.id)
+        .map((a) => sanitizeAccount(a)),
     })),
   });
 }));
 
-router.post('/api/admin/users/:id/links', wrap(requireAdmin, async (req, res) => {
+router.post('/api/admin/users/:id/accounts', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { id } = req.params as { id: string };
-  const { provider: rawProvider, label: rawLabel, url: rawUrl } = req.body ?? {};
+  const { provider: rawProvider, label: rawLabel, identifier: rawIdentifier, secret: rawSecret } = req.body ?? {};
   const provider = normalizeProvider(rawProvider);
   if (!provider) return res.status(400).json({ error: 'provider must be a lowercase slug (a-z, 0-9, _, -)' });
-  const url = normalizeLinkUrl(rawUrl);
-  if (!url) return res.status(400).json({ error: 'url must be an http:// or https:// link' });
+  const identifier = normalizeIdentifier(provider, rawIdentifier);
+  if (!identifier) {
+    return res.status(400).json({ error: `identifier is invalid for provider ${provider}` });
+  }
   const label = normalizeLabel(rawLabel);
+  const secretResult = normalizeSecretForProvider(provider, rawSecret);
+  if (secretResult.error) return res.status(400).json({ error: secretResult.error });
   const user = await one<{ id: string }>(`SELECT id FROM users WHERE id = $1`, [id]);
   if (!user) return res.status(404).json({ error: 'user not found' });
-  const link = await one<{ id: string; provider: string; label: string | null; url: string; updated_at: Date }>(
-    `INSERT INTO user_links (user_id, provider, label, url, updated_at)
-     VALUES ($1, $2, $3, $4, now())
-     ON CONFLICT (user_id, provider) DO UPDATE
-       SET label = EXCLUDED.label, url = EXCLUDED.url, updated_at = now()
-     RETURNING id, provider, label, url, updated_at`,
-    [id, provider, label, url]
-  );
-  await query(
-    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_LINK_UPDATED', $2, $3)`,
-    [admin.id, `${id}:${provider}`, JSON.stringify({ url })]
-  );
-  res.json({
-    ok: true,
-    link: {
-      id: link!.id,
-      provider: link!.provider,
-      label: link!.label,
-      url: link!.url,
-      updatedAt: link!.updated_at,
-    },
-  });
+  try {
+    const account = await one<UserAccountRow>(
+      `INSERT INTO user_accounts (user_id, provider, label, identifier, secret_encrypted, updated_at)
+       VALUES ($1, $2, $3, $4, $5, now())
+       RETURNING id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at`,
+      [id, provider, label, identifier, secretResult.value ? encryptSecret(secretResult.value) : null]
+    );
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_CREATED', $2, $3)`,
+      [admin.id, account!.id, JSON.stringify({ provider, identifier })]
+    );
+    res.json({ ok: true, account: sanitizeAccount(account!) });
+  } catch (err) {
+    if ((err as { code?: string }).code === '23505') {
+      return res.status(409).json({ error: 'this account is already linked to the user' });
+    }
+    throw err;
+  }
 }));
 
-router.delete('/api/admin/users/:id/links/:provider', wrap(requireAdmin, async (req, res) => {
+router.patch('/api/admin/users/:id/accounts/:accountId', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
-  const { id, provider: rawProvider } = req.params as { id: string; provider: string };
-  const provider = normalizeProvider(rawProvider);
-  if (!provider) return res.status(400).json({ error: 'invalid provider' });
-  const deleted = await one<{ id: string }>(
-    `DELETE FROM user_links WHERE user_id = $1 AND provider = $2 RETURNING id`,
-    [id, provider]
+  const { id, accountId } = req.params as { id: string; accountId: string };
+  const existing = await one<UserAccountRow>(
+    `SELECT id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at
+     FROM user_accounts WHERE id = $1 AND user_id = $2`,
+    [accountId, id]
   );
-  if (!deleted) return res.status(404).json({ error: 'link not found' });
+  if (!existing) return res.status(404).json({ error: 'account not found' });
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const provider =
+    body.provider !== undefined ? normalizeProvider(body.provider) : existing.provider;
+  if (!provider) return res.status(400).json({ error: 'provider must be a lowercase slug (a-z, 0-9, _, -)' });
+
+  const identifier =
+    body.identifier !== undefined
+      ? normalizeIdentifier(provider, body.identifier)
+      : normalizeIdentifier(provider, existing.identifier);
+  if (!identifier) {
+    return res.status(400).json({ error: `identifier is invalid for provider ${provider}` });
+  }
+
+  const label = body.label !== undefined ? normalizeLabel(body.label) : existing.label;
+  const isActive = body.isActive !== undefined ? Boolean(body.isActive) : existing.is_active;
+
+  let secretEncrypted = existing.secret_encrypted;
+  if (body.clearSecret === true) {
+    secretEncrypted = null;
+  } else if (body.secret !== undefined && String(body.secret ?? '').trim() !== '') {
+    const secretResult = normalizeSecretForProvider(provider, body.secret);
+    if (secretResult.error) return res.status(400).json({ error: secretResult.error });
+    secretEncrypted = secretResult.value ? encryptSecret(secretResult.value) : null;
+  }
+
+  try {
+    const updated = await one<UserAccountRow>(
+      `UPDATE user_accounts
+       SET provider = $1, label = $2, identifier = $3, secret_encrypted = $4,
+           is_active = $5, updated_at = now()
+       WHERE id = $6 AND user_id = $7
+       RETURNING id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at`,
+      [provider, label, identifier, secretEncrypted, isActive, accountId, id]
+    );
+    if (!updated) return res.status(404).json({ error: 'account not found' });
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_UPDATED', $2, $3)`,
+      [admin.id, accountId, JSON.stringify({ provider, identifier, isActive })]
+    );
+    res.json({ ok: true, account: sanitizeAccount(updated) });
+  } catch (err) {
+    if ((err as { code?: string }).code === '23505') {
+      return res.status(409).json({ error: 'this account is already linked to the user' });
+    }
+    throw err;
+  }
+}));
+
+router.delete('/api/admin/users/:id/accounts/:accountId', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id, accountId } = req.params as { id: string; accountId: string };
+  const deleted = await one<{ id: string; provider: string; identifier: string }>(
+    `DELETE FROM user_accounts WHERE id = $1 AND user_id = $2
+     RETURNING id, provider, identifier`,
+    [accountId, id]
+  );
+  if (!deleted) return res.status(404).json({ error: 'account not found' });
   await query(
-    `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'USER_LINK_DELETED', $2)`,
-    [admin.id, `${id}:${provider}`]
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_DELETED', $2, $3)`,
+    [admin.id, accountId, JSON.stringify({ provider: deleted.provider, identifier: deleted.identifier })]
   );
   res.json({ ok: true });
 }));
@@ -635,7 +704,10 @@ router.delete('/api/admin/users/:id/links/:provider', wrap(requireAdmin, async (
 // ---------- Admin: automation logs ----------
 router.get('/api/admin/automation', wrap(requireAdmin, async (_req, res) => {
   const runs = await many(
-    `SELECT * FROM automation_runs ORDER BY started_at DESC LIMIT 30`
+    `SELECT ar.*, u.display_name AS user_name, u.email AS user_email
+     FROM automation_runs ar
+     LEFT JOIN users u ON u.id = ar.user_id
+     ORDER BY ar.started_at DESC LIMIT 30`
   );
   res.json({ runs });
 }));
@@ -741,11 +813,11 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
        ORDER BY r.ends_at DESC LIMIT 1`,
       [g.id]
     );
-    const bypass = await one<{ reason: string; ends_at: Date }>(
+    const bypass = await one<{ reason: string; ends_at: Date | null }>(
       `SELECT mb.reason, mb.ends_at
        FROM manual_bypass mb
-       WHERE mb.group_id = $1 AND mb.status = 'ACTIVE' AND mb.ends_at > now()
-       ORDER BY mb.ends_at DESC LIMIT 1`,
+       WHERE mb.group_id = $1 AND mb.status = 'ACTIVE' AND (mb.ends_at IS NULL OR mb.ends_at > now())
+       ORDER BY mb.ends_at DESC NULLS FIRST LIMIT 1`,
       [g.id]
     );
     const blocked = g.force_blackout || (!redemption && !bypass);
@@ -759,7 +831,9 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
       detail = `${redemption.package_name} until ${new Date(redemption.ends_at).toLocaleTimeString()}`;
     } else if (bypass) {
       state = 'bypass';
-      detail = `Emergency: ${bypass.reason} until ${new Date(bypass.ends_at).toLocaleTimeString()}`;
+      detail = bypass.ends_at
+        ? `Emergency: ${bypass.reason} until ${new Date(bypass.ends_at).toLocaleTimeString()}`
+        : `Emergency: ${bypass.reason} forever`;
     } else {
       state = 'blocked';
       detail = 'No active pass or bypass — blackout';
@@ -779,7 +853,8 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
   const activeBypasses = await many(
     `SELECT mb.*, u.display_name AS requested_by
      FROM manual_bypass mb JOIN users u ON u.id = mb.requested_by
-     WHERE mb.status = 'ACTIVE' AND mb.ends_at > now()`
+     WHERE mb.status = 'ACTIVE' AND (mb.ends_at IS NULL OR mb.ends_at > now())
+     ORDER BY mb.ends_at DESC NULLS FIRST`
   );
 
   res.json({

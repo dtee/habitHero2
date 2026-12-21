@@ -16,6 +16,25 @@ CREATE TABLE users (
     last_login_at TIMESTAMPTZ
 );
 
+-- 1b. Per-User External Accounts -----------------------------------
+-- A user may link any number of accounts per provider (multiple Keybr
+-- profiles, multiple Khan Academy accounts, etc.). Automated checkers
+-- iterate over these rows and keep watermarks per account.
+CREATE TABLE user_accounts (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id          UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider         TEXT NOT NULL,                    -- keybr, khan_academy, lichess, ...
+    label            TEXT,                             -- optional human label
+    identifier       TEXT NOT NULL,                    -- profile URL, username, etc.
+    secret_encrypted TEXT,                             -- AES-256-GCM (e.g. Khan session cookies)
+    is_active        BOOLEAN NOT NULL DEFAULT true,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX uq_user_accounts_provider_identifier
+    ON user_accounts (user_id, provider, lower(identifier));
+CREATE INDEX idx_user_accounts_user ON user_accounts (user_id, provider);
+
 -- 2. Device Groups & Devices --------------------------------------
 CREATE TABLE device_groups (
     id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -74,6 +93,7 @@ CREATE TABLE work_types (
 CREATE TABLE work_submissions (
     id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id            UUID NOT NULL REFERENCES users(id),
+    user_account_id    UUID REFERENCES user_accounts(id) ON DELETE SET NULL,
     work_type_id       UUID NOT NULL REFERENCES work_types(id),
     units_claimed      NUMERIC(8,2) NOT NULL CHECK (units_claimed > 0),
     credits_calculated INTEGER NOT NULL CHECK (credits_calculated >= 0),
@@ -89,6 +109,7 @@ CREATE TABLE work_submissions (
 );
 CREATE INDEX idx_submissions_user_time ON work_submissions (user_id, submitted_at DESC);
 CREATE INDEX idx_submissions_pending   ON work_submissions (status) WHERE status = 'PENDING';
+CREATE INDEX idx_submissions_account   ON work_submissions (user_account_id);
 
 -- 6. Access Packages & Redemptions ---------------------------------
 CREATE TABLE access_packages (
@@ -128,10 +149,10 @@ CREATE TABLE manual_bypass (
     requested_by UUID NOT NULL REFERENCES users(id),
     reason       TEXT NOT NULL,
     starts_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    ends_at      TIMESTAMPTZ NOT NULL,
+    ends_at      TIMESTAMPTZ,                          -- NULL = Forever (until manually ended)
     status       TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','EXPIRED','CANCELLED')),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (ends_at > starts_at)
+    CHECK (ends_at IS NULL OR ends_at > starts_at)
 );
 
 -- 8. Immutable Credit Ledger ---------------------------------------
@@ -160,27 +181,32 @@ LEFT JOIN credit_ledger l ON l.user_id = u.id
 GROUP BY u.id;
 
 -- 9. Provider Watermarks (auto-check dedupe) ------------------------
--- One row per automated work type.
+-- One row per (automated work type, linked account). Sharing a counter
+-- across accounts or users would let one account's work mask another's.
 --   Khan: delta = sessions with eventTimestamp > last_synced_at
 --   Keybr: delta = today's cumulative seconds - last_counter,
 --          reset when synced_day != today (midnight guard)
+--   Lichess: delta = today's game seconds - last_counter (leftover kept)
 CREATE TABLE provider_watermarks (
-    work_type_id   UUID PRIMARY KEY REFERENCES work_types(id) ON DELETE CASCADE,
+    work_type_id   UUID NOT NULL REFERENCES work_types(id) ON DELETE CASCADE,
+    user_account_id UUID NOT NULL REFERENCES user_accounts(id) ON DELETE CASCADE,
     last_synced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_counter   BIGINT NOT NULL DEFAULT 0,
     synced_day     DATE NOT NULL,
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (work_type_id, user_account_id)
 );
 
 -- 10. Automation Runs ------------------------------------------------
 CREATE TABLE automation_runs (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id         UUID REFERENCES users(id) ON DELETE SET NULL,
     trigger         TEXT NOT NULL CHECK (trigger IN ('KID_BUTTON','SCHEDULE')),
     started_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at     TIMESTAMPTZ,
     status          TEXT NOT NULL DEFAULT 'RUNNING'
                     CHECK (status IN ('RUNNING','SUCCESS','PARTIAL','FAILED')),
-    summary_json    JSONB,               -- per provider: {keybr:{...}, khan:{courses:[...]}}
+    summary_json    JSONB,               -- { accounts: [{provider, accountId, status, credits, ...}] }
     credits_awarded INTEGER NOT NULL DEFAULT 0,
     error           TEXT
 );
@@ -214,18 +240,3 @@ CREATE TABLE audit_logs (
     detail_json JSONB,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
--- 14. User Links (external accounts associated with a user) --------
--- Per-user links used by automated checkers and for quick reference,
--- e.g. provider='keybr', url='https://www.keybr.com/profile/...'.
-CREATE TABLE user_links (
-    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    provider   TEXT NOT NULL,              -- short slug, e.g. 'keybr', 'khan_academy'
-    label      TEXT,
-    url        TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (user_id, provider)
-);
-CREATE INDEX idx_user_links_user ON user_links (user_id);

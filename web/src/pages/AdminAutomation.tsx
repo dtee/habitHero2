@@ -27,12 +27,28 @@ export default function AdminAutomation() {
                 <div>
                   <p className="text-sm font-medium">
                     {run.trigger === 'KID_BUTTON' ? 'Kid triggered' : 'Scheduled'} · {new Date(run.started_at).toLocaleString()}
+                    {run.user_name ? ` · ${run.user_name}` : run.user_email ? ` · ${run.user_email}` : ''}
                   </p>
                   <p className="text-xs text-gray-500">
                     {run.credits_awarded} credits awarded
-                    {run.error && ` · Error: ${run.error.slice(0, 80)}`}
+                    {run.error && ` · Error: ${String(run.error).slice(0, 140)}`}
                   </p>
-                  {run.summary_json?.providers && (
+                  {Array.isArray(run.summary_json?.accounts) && (
+                    <div className="text-xs text-gray-500 mt-1 space-y-0.5">
+                      {run.summary_json.accounts.map((a: any, idx: number) => {
+                        const who = `${a.provider}${a.label ? ` (${a.label})` : ''}`;
+                        return (
+                          <p key={a.accountId ?? `${a.provider}-${idx}`}>
+                            {who}: {a.status}
+                            {a.status === 'ok' && a.credits ? ` (+${a.credits} credits, ${a.units} units)` : ''}
+                            {a.status === 'error' && a.error ? ` — ${a.error}` : ''}
+                            {a.status === 'skipped' && a.note ? ` — ${a.note}` : ''}
+                          </p>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {!Array.isArray(run.summary_json?.accounts) && Array.isArray(run.summary_json?.providers) && (
                     <p className="text-xs text-gray-500 mt-1">
                       {run.summary_json.providers.map((p: any) => `${p.key}: ${p.status}${p.credits ? ` (+${p.credits})` : ''}`).join(', ')}
                     </p>

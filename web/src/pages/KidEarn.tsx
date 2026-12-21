@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { getMe, submitWork, runAutoCheck } from '../api';
 
+interface AutoLine {
+  text: string;
+  tone: 'good' | 'bad' | 'muted';
+}
+
 export default function KidEarn() {
   const [data, setData] = useState<any>(null);
   const [selectedWork, setSelectedWork] = useState('');
@@ -8,7 +13,7 @@ export default function KidEarn() {
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [autoChecking, setAutoChecking] = useState(false);
-  const [autoResult, setAutoResult] = useState('');
+  const [autoLines, setAutoLines] = useState<AutoLine[]>([]);
   const [message, setMessage] = useState('');
 
   useEffect(() => {
@@ -17,16 +22,37 @@ export default function KidEarn() {
 
   const handleAutoCheck = async () => {
     setAutoChecking(true);
-    setAutoResult('');
+    setAutoLines([]);
     try {
       const res = await runAutoCheck();
-      const parts = res.providers
-        .filter((p: any) => p.credits > 0)
-        .map((p: any) => `+${p.credits} credits (${p.key})`);
-      setAutoResult(parts.length ? parts.join(', ') : 'No new work detected');
+      const accounts = Array.isArray(res.accounts) ? res.accounts : [];
+      if (!accounts.length) {
+        setAutoLines([
+          {
+            text: res.error || 'No linked accounts yet — ask a parent to add one.',
+            tone: 'muted',
+          },
+        ]);
+      } else {
+        setAutoLines(
+          accounts.map((a: any): AutoLine => {
+            const who = `${a.provider}${a.label ? ` (${a.label})` : ''}`;
+            if (a.status === 'ok') {
+              return {
+                text: a.credits > 0 ? `+${a.credits} credits (${who})` : `No new work detected (${who})`,
+                tone: a.credits > 0 ? 'good' : 'muted',
+              };
+            }
+            if (a.status === 'error') {
+              return { text: `${who}: ${a.error ?? 'check failed'}`, tone: 'bad' };
+            }
+            return { text: `${who}: ${a.note ?? 'skipped'}`, tone: 'muted' };
+          })
+        );
+      }
       setData(await getMe());
     } catch (err: any) {
-      setAutoResult(`Couldn't check automatically — ${err.message}`);
+      setAutoLines([{ text: `Couldn't check automatically — ${err.message}`, tone: 'bad' }]);
     } finally {
       setAutoChecking(false);
     }
@@ -74,10 +100,25 @@ export default function KidEarn() {
           disabled={autoChecking}
           className="btn btn-primary w-full"
         >
-          {autoChecking ? 'Checking Keybr... Checking Khan Academy...' : '⚡ Check My Work (Auto)'}
+          {autoChecking ? 'Checking your linked accounts…' : '⚡ Check My Work (Auto)'}
         </button>
-        {autoResult && (
-          <p className="mt-2 text-sm text-green-600 font-medium">{autoResult}</p>
+        {autoLines.length > 0 && (
+          <div className="mt-2 space-y-1">
+            {autoLines.map((line, idx) => (
+              <p
+                key={idx}
+                className={`text-sm font-medium ${
+                  line.tone === 'good'
+                    ? 'text-green-600'
+                    : line.tone === 'bad'
+                      ? 'text-red-600'
+                      : 'text-gray-500'
+                }`}
+              >
+                {line.text}
+              </p>
+            ))}
+          </div>
         )}
       </div>
 

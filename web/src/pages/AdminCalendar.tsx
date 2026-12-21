@@ -90,7 +90,10 @@ export default function AdminCalendar() {
               {data.bypasses.map((b: any, i: number) => (
                 <div key={i} className="flex justify-between text-sm bg-yellow-50 rounded p-1">
                   <span>{b.reason} by {b.requested_by}</span>
-                  <span className="text-xs">{new Date(b.starts_at).toLocaleTimeString()} – {new Date(b.ends_at).toLocaleTimeString()}</span>
+                  <span className="text-xs">
+                    {new Date(b.starts_at).toLocaleTimeString()} –{' '}
+                    {b.ends_at ? new Date(b.ends_at).toLocaleTimeString() : 'forever'}
+                  </span>
                 </div>
               ))}
             </div>

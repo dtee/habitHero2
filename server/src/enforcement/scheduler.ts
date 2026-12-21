@@ -30,7 +30,7 @@ export function startScheduler() {
       // 3. Expire manual bypasses
       await query(
         `UPDATE manual_bypass SET status = 'EXPIRED'
-         WHERE status = 'ACTIVE' AND ends_at <= now()`
+         WHERE status = 'ACTIVE' AND ends_at IS NOT NULL AND ends_at <= now()`
       );
 
       // 4. Recompute + push rules (syncEnforcement handles change detection

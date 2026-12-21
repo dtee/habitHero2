@@ -88,10 +88,10 @@ export async function createOverride(userId: string, delta: number, reason: stri
   });
 }
 
-export async function createBypass(groupId: string, minutes: number, reason: string) {
+export async function createBypass(groupId: string, minutes: number | null, reason: string) {
   return api('/api/admin/bypass', {
     method: 'POST',
-    body: JSON.stringify({ groupId, minutes, reason }),
+    body: JSON.stringify({ groupId, minutes, forever: minutes === null, reason }),
   });
 }
 
@@ -180,20 +180,41 @@ export async function syncAdguard() {
   return api('/api/admin/sync', { method: 'POST' });
 }
 
-// Admin: users & per-user linked accounts (e.g. Keybr profile)
+// Admin: users & per-user linked accounts (multiple per provider allowed)
 export async function getUsers() {
   return api('/api/admin/users');
 }
 
-export async function saveUserLink(userId: string, data: { provider: string; label?: string; url: string }) {
-  return api(`/api/admin/users/${userId}/links`, {
+export async function saveUserAccount(
+  userId: string,
+  data: { provider: string; label?: string; identifier: string; secret?: string }
+) {
+  return api(`/api/admin/users/${userId}/accounts`, {
     method: 'POST',
     body: JSON.stringify(data),
   });
 }
 
-export async function deleteUserLink(userId: string, provider: string) {
-  return api(`/api/admin/users/${userId}/links/${encodeURIComponent(provider)}`, {
+export async function updateUserAccount(
+  userId: string,
+  accountId: string,
+  data: {
+    provider?: string;
+    label?: string;
+    identifier?: string;
+    secret?: string;
+    clearSecret?: boolean;
+    isActive?: boolean;
+  }
+) {
+  return api(`/api/admin/users/${userId}/accounts/${accountId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deleteUserAccount(userId: string, accountId: string) {
+  return api(`/api/admin/users/${userId}/accounts/${accountId}`, {
     method: 'DELETE',
   });
 }

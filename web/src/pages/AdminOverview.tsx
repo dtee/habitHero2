@@ -6,7 +6,7 @@ export default function AdminOverview() {
   const [submissions, setSubmissions] = useState<any[]>([]);
   const [network, setNetwork] = useState<any>(null);
   const [bypassModal, setBypassModal] = useState(false);
-  const [bypassMinutes, setBypassMinutes] = useState(30);
+  const [bypassDuration, setBypassDuration] = useState('30');
   const [bypassReason, setBypassReason] = useState('');
   const [bypassError, setBypassError] = useState('');
   const [forceBusy, setForceBusy] = useState(false);
@@ -54,8 +54,14 @@ export default function AdminOverview() {
       if (targetGroup?.state === 'force') {
         await forceBlackout(false, groupId);
       }
-      const res = await createBypass(groupId, bypassMinutes, bypassReason);
-      setMessage(`Emergency bypass active until ${new Date(res.endsAt).toLocaleTimeString()}`);
+      const forever = bypassDuration === 'forever';
+      const minutes = forever ? null : Number(bypassDuration);
+      const res = await createBypass(groupId, minutes, bypassReason);
+      setMessage(
+        forever
+          ? 'Emergency bypass active forever — internet will not be blocked again until it is ended.'
+          : `Emergency bypass active until ${new Date(res.endsAt).toLocaleTimeString()}`
+      );
       setBypassModal(false);
       setBypassReason('');
       setBypassError('');
@@ -178,7 +184,7 @@ export default function AdminOverview() {
         )}
         {network?.activeBypasses?.length > 0 && (
           <p className="text-xs text-yellow-600 mt-1">
-            Emergency bypass: {network.activeBypasses.map((b: any) => `${b.reason} until ${new Date(b.ends_at).toLocaleTimeString()}`).join(', ')}
+            Emergency bypass: {network.activeBypasses.map((b: any) => `${b.reason} ${b.ends_at ? `until ${new Date(b.ends_at).toLocaleTimeString()}` : 'forever'}`).join(', ')}
           </p>
         )}
       </div>
@@ -250,10 +256,14 @@ export default function AdminOverview() {
                   Force blackout is active — activating Emergency Unblock will clear it for this group.
                 </p>
               )}
-              <select value={bypassMinutes} onChange={e => setBypassMinutes(Number(e.target.value))} className="w-full border rounded-lg px-3 py-2">
+              <select value={bypassDuration} onChange={e => setBypassDuration(e.target.value)} className="w-full border rounded-lg px-3 py-2">
                 <option value={15}>15 minutes</option>
                 <option value={30}>30 minutes</option>
                 <option value={60}>1 hour</option>
+                <option value={180}>3 hours</option>
+                <option value={360}>6 hours</option>
+                <option value={720}>12 hours</option>
+                <option value="forever">Forever (do not block again)</option>
               </select>
               <input
                 type="text"

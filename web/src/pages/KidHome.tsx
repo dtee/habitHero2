@@ -15,7 +15,7 @@ interface MeData {
     remainingCredits: number | null;
   }>;
   activePass: { packageName: string; startsAt: string; endsAt: string } | null;
-  activeBypass: { endsAt: string; reason: string } | null;
+  activeBypass: { endsAt: string | null; reason: string } | null;
 }
 
 function formatCountdown(endsAt: string): string {
@@ -59,7 +59,9 @@ export default function KidHome() {
   if (!data) return <div className="p-4">Loading...</div>;
 
   const isUnlocked = !!data.activePass && new Date(data.activePass.endsAt) > new Date();
-  const isBypassed = !!data.activeBypass && new Date(data.activeBypass.endsAt) > new Date();
+  const isBypassed =
+    !!data.activeBypass &&
+    (!data.activeBypass.endsAt || new Date(data.activeBypass.endsAt) > new Date());
 
   return (
     <div className="max-w-2xl mx-auto p-4 space-y-4">
@@ -83,7 +85,10 @@ export default function KidHome() {
           <div>
             <p className="text-lg font-bold text-yellow-700">Internet Unlocked (Emergency)</p>
             <p className="text-sm text-yellow-600">
-              {data.activeBypass!.reason} — {formatCountdown(data.activeBypass!.endsAt)} remaining
+              {data.activeBypass!.reason} —{' '}
+              {data.activeBypass!.endsAt
+                ? `${formatCountdown(data.activeBypass!.endsAt)} remaining`
+                : 'unlimited (emergency unlock)'}
             </p>
           </div>
         ) : (

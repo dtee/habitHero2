@@ -21,7 +21,7 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 ### Earn (`/earn`)
 - Catalog cards sorted by credits-per-unit ("Top Earner" badge), each showing today's used/cap and remaining credits.
 - Manual submission form: work type, units/minutes, optional note → creates `PENDING` submission.
-- **Auto-Check button** → runs the checker (see §3) using the user's linked accounts from `/admin/users` (e.g. the user's Keybr profile URL), shows per-provider spinner (`Checking Keybr… Checking Khan Academy…`), then result cards: `+12 credits (Khan Fractions)`, `+8 credits (Keybr)` or friendly failure ("Couldn't check automatically — submit manually?").
+- **Auto-Check button** → runs the checker (see §3) over every active linked account of the signed-in user from `/admin/users` (Keybr profiles, Khan Academy accounts, Lichess usernames), shows a generic checking state, then one result line per account: credits earned, "No new work detected", or that account's friendly error (for example an expired Khan session). If the user has no linked accounts, the UI says to ask a parent to add one.
 
 ### Redeem / Unlock (`/store`) — Raiden-initiated unlock flow
 1. Store lists all packages from `access_packages` with exact credit cost, "fits your balance ✓/✗", and exact unlock→relock times.
@@ -64,20 +64,21 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 
 ### Users & Linked Accounts (`/admin/users`)
 - Lists every user (admin + user) with username/email, display name, role, and last login.
-- Per user: card showing the user's linked external accounts (`provider`, optional `label`, clickable `url`, last updated) and a form to add or update one provider at a time.
-- Add/Update: pick or type a provider slug (suggestions: `keybr`, `khan_academy`), optional label, http(s) URL → `POST /api/admin/users/:id/links` (upsert by user+provider).
-- Remove: `DELETE /api/admin/users/:id/links/:provider`.
-- For Raiden the seeded `keybr` link is the profile the Keybr auto-checker reads; editing it here changes what "Check My Work (Auto)" inspects. If a user has no `keybr` link, the Keybr check fails with "No Keybr profile link configured for this user".
-- Link changes are written to `audit_logs` (`USER_LINK_UPDATED` / `USER_LINK_DELETED`).
+- Per user: cards for all linked accounts (`provider`, optional `label`, identifier/URL, active/inactive, whether a session secret is saved, last updated), plus **Add account**, **Edit**, **Cancel**, and **Remove** actions keyed by account id.
+- Multiple accounts per provider are allowed (for example two Keybr profiles or two Khan Academy accounts). Duplicate `(user, provider, identifier)` entries are rejected with 409.
+- Add: pick or type a provider slug (suggestions: `keybr`, `khan_academy`, `lichess`), optional label, identifier (Keybr/Khan profile URL or Lichess/Khan username), and for Khan Academy a write-only session-cookie JSON field → `POST /api/admin/users/:id/accounts`.
+- Edit: `PATCH /api/admin/users/:id/accounts/:accountId`; leaving the Khan cookie field blank keeps the saved session. Remove: `DELETE /api/admin/users/:id/accounts/:accountId`.
+- Each account feeds "Check My Work (Auto)"; removing or deactivating one stops it from being checked without affecting the other accounts.
+- Account changes are written to `audit_logs` (`USER_ACCOUNT_CREATED` / `USER_ACCOUNT_UPDATED` / `USER_ACCOUNT_DELETED`) without secret values.
 
 ### Devices (`/admin/devices`) · Whitelist (`/admin/whitelist`) · Rules (`/admin/rules`) · Automation Logs (`/admin/automation`) · Settings (`/admin/settings`)
 - As specified in `spec.md` §3.B, plus **Settings**: AdGuard Home base URL + API credential, OPNsense API credential, "Test connection" buttons, household timezone. Per-user accounts/links (Keybr profile URL, etc.) live on `/admin/users`, not in Settings.
 
 ### Emergency Unblock Flow (admin-initiated, e.g. online class)
 1. Admin taps **Emergency Unblock** on `/admin`.
-2. Modal: duration preset (15m / 30m / 1h) or custom, **reason required**, device-group scope.
+2. Modal: duration preset (15m / 30m / 1h / 3h / 6h / 12h / Forever) or custom, **reason required**, device-group scope. **Forever** stores `manual_bypass.ends_at = NULL`: the bypass stays active until an admin ends it (or force blackout overrides it), so the scheduler never re-blocks automatically.
 3. Creates a `manual_bypass` record — **separate state machine** from credit redemptions: it never debits credits, never appears in the ledger, and is unaffected by redemption expiry.
-4. Sync pushes unblock rules for the scoped group; on expiry it re-applies the block automatically.
+4. Sync pushes unblock rules for the scoped group; on expiry it re-applies the block automatically. A Forever bypass has no expiry and is never expired by the scheduler.
 5. Logged on the calendar day view so admin sees why internet was open.
 
 ## 3. Automated Credit Check — watermark-delta contract
@@ -86,8 +87,9 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 
 | Provider | What the checker reads | Credit math | Idempotency |
 |---|---|---|---|
-| **Khan Academy** | Completed exercises **per course** (course = `work_types` row, `automation_key = khan_<course>`) | 2 credits/exercise × new completions since watermark | Per-course watermark; course A re-check never touches course B |
-| **Keybr** | Practice minutes on the **user's linked Keybr profile** (`user_links` where `user_id` = run user and `provider = 'keybr'`, edited at `/admin/users`) since watermark (fall back to lesson count if minutes unavailable) | 1 credit/minute × delta | Single watermark per work type keyed to the user; delta-only |
+| **Khan Academy** | Completed exercises **per course** for each linked Khan account (course = `work_types` row, `automation_key = khan_<course>`); each account uses its own encrypted session cookies | 2 credits/exercise × new completions since that account's watermark; user daily cap shared | Per-account, per-course watermark; course A re-check never touches course B |
+| **Keybr** | Practice minutes from each linked **Keybr profile URL** (`user_accounts`, multiple allowed) since that account's watermark | 1 credit/minute × delta; user daily cap shared | Per-account watermark; delta-only |
+| **Lichess** | Finished non-correspondence games today for each linked **Lichess username** via the public games API | 5-minute blocks from game time; user daily cap shared with manual chess entries | Per-account watermark; leftover seconds kept for next check |
 
 - Run record (`automation_runs`): trigger (kid button / schedule), provider, stdout/summary JSON, credits calculated, errors.
 - Per `work_types.auto_approve`: true → auto-approve + ledger write; false → `PENDING` in admin queue.
@@ -110,6 +112,7 @@ Admin can add more course rows later via `/admin/rules`; the checker discovers c
 - `work_types.course_key TEXT` (nullable; = `automation_key` for auto rows)
 - `provider_watermarks (work_type_id, last_synced_at, last_counter)` — dedupe state
 - `automation_runs` — run history for `/admin/automation`
-- `manual_bypass (id, group_id, reason, starts_at, ends_at, status)` — emergency unblock state machine
+- `manual_bypass (id, group_id, reason, starts_at, ends_at, status)` — emergency unblock state machine; `ends_at` is nullable (`NULL` = Forever)
 - `credit_ledger.redemption_id` → real FK to `access_redemptions(id)`
-- `user_links (id, user_id, provider, label, url, created_at, updated_at)` with `UNIQUE (user_id, provider)` — per-user external accounts (e.g. Keybr profile); replaces the old household-wide `keybr.profile_url` setting
+- `user_accounts (id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at)` with `UNIQUE (user_id, provider, lower(identifier))` — multiple per-user external accounts per provider; replaces `user_links` and the old household-wide `keybr.profile_url` setting
+- `provider_watermarks` primary key `(work_type_id, user_account_id)` — per-account dedupe; `work_submissions.user_account_id` records which account earned credits; `automation_runs.user_id` records which user ran the check

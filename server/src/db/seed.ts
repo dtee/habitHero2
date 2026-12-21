@@ -24,18 +24,21 @@ async function seed() {
   await query(`BEGIN`);
 
   // --- Per-user linked accounts -------------------------------------------
-  // The Keybr auto-checker reads the keybr link of the user it runs for,
-  // not a global setting. If a legacy seeded user exists, attach the default
-  // link once; admin edits at /admin/users are preserved across re-seeds.
+  // External accounts belong to a user (many per provider are allowed). If a
+  // legacy seeded user exists, attach the default Keybr account once; admin
+  // edits at /admin/users are preserved across re-seeds.
   const kid = await query<{ id: string }>(
     `SELECT id FROM users WHERE username = $1`,
     [process.env.KID_USERNAME ?? 'raiden']
   );
   if (kid.rows[0]) {
     await query(
-      `INSERT INTO user_links (user_id, provider, label, url)
-       VALUES ($1, 'keybr', 'Keybr profile', $2)
-       ON CONFLICT (user_id, provider) DO NOTHING`,
+      `INSERT INTO user_accounts (user_id, provider, label, identifier)
+       SELECT $1, 'keybr', 'Keybr profile', $2
+       WHERE NOT EXISTS (
+         SELECT 1 FROM user_accounts
+         WHERE user_id = $1 AND provider = 'keybr' AND lower(identifier) = lower($2)
+       )`,
       [kid.rows[0].id, KEYBR_PROFILE_URL]
     );
   }
@@ -88,7 +91,7 @@ async function seed() {
     ['Khan Academy — Multiplication & Division', 'exercise', 2, 8, 'AUTO', 'khan_mult_div', false],
     ['Khan Academy — Word Problems (mixed)', 'exercise', 2, 4, 'AUTO', 'khan_word_problems', false],
     ['Keybr Typing Practice', 'minute', 1, 30, 'AUTO', 'keybr', false],
-    ['Chess (Lichess / Chess.com)', '5-minute block', 1, 12, 'MANUAL', null, false],
+    ['Chess (Lichess / Chess.com)', '5-minute block', 1, 12, 'HYBRID', 'lichess', false],
     ['Math Problems', 'problem', 1, 20, 'MANUAL', null, false],
     ['Bonus: Tidy Room / Help Chore', 'task', 10, 2, 'MANUAL', null, false],
   ];
@@ -104,14 +107,8 @@ async function seed() {
     );
   }
 
-  // --- Watermark rows for AUTO work types -----------------------------------
-  await query(
-    `INSERT INTO provider_watermarks (work_type_id, last_synced_at, last_counter, synced_day)
-     SELECT id, now(), 0, CURRENT_DATE FROM work_types
-     WHERE automation_key IS NOT NULL
-     ON CONFLICT (work_type_id) DO NOTHING`,
-    []
-  );
+  // Watermarks are created lazily per (work type, linked account) by the
+  // automation runner; there is nothing to seed before accounts exist.
 
   // --- Access packages (credit-economy.md §3) -------------------------------
   const packages = [
@@ -156,7 +153,7 @@ async function seed() {
       [key, value, secret]
     );
   }
-  // Keybr profile is a per-user link now (user_links); drop the legacy key.
+  // Keybr profile is a per-user account now (user_accounts); drop the legacy key.
   await query(`DELETE FROM settings WHERE key = 'keybr.profile_url'`);
 
   await query(`COMMIT`);

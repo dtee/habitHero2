@@ -14,7 +14,7 @@ Seed targets: `work_types`, `access_packages`, ledger rules. All values are admi
 | Khan Academy — Multiplication & Division | AUTO | 2 credits / completed exercise | 8 exercises | 16 |
 | Khan Academy — Word Problems (mixed) | AUTO | 2 credits / completed exercise | 4 exercises | 8 |
 | Keybr | AUTO | 1 credit / minute practiced | 30 minutes | 30 |
-| Chess (Lichess/Chess.com) | MANUAL | 1 credit / 5 minutes | 60 minutes | 12 |
+| Chess (Lichess/Chess.com) | HYBRID (Lichess auto, Chess.com manual) | 1 credit / 5 minutes | 60 minutes | 12 |
 | Math Problems | MANUAL | 1 credit / correct problem | 20 problems | 20 |
 | Bonus: Tidy Room / Help Chore | MANUAL | 10 credits / task | 2 tasks | 20 |
 

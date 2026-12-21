@@ -128,21 +128,25 @@ CREATE TABLE access_redemptions (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- 8. Per-User External Account Links
--- External accounts/links that belong to a specific user (not to the
--- household). Used by automated checkers and for quick admin reference,
--- e.g. provider = 'keybr', url = 'https://www.keybr.com/profile/...'.
-CREATE TABLE user_links (
+-- 8. Per-User External Accounts
+-- External accounts belong to a specific user (not to the household). A user
+-- may have multiple accounts per provider (several Keybr profiles, several
+-- Khan Academy accounts, several Lichess usernames). Used by automated
+-- checkers and for quick admin reference.
+CREATE TABLE user_accounts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL,                 -- short slug, e.g. 'keybr', 'khan_academy'
+    provider TEXT NOT NULL,                 -- short slug, e.g. 'keybr', 'khan_academy', 'lichess'
     label TEXT,                             -- optional human label
-    url TEXT NOT NULL,                      -- http(s) link to the user's account/profile
+    identifier TEXT NOT NULL,               -- profile URL, username, or other provider identifier
+    secret_encrypted TEXT,                  -- AES-256-GCM secret (e.g. Khan session cookies)
+    is_active BOOLEAN NOT NULL DEFAULT true,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (user_id, provider)
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_user_links_user ON user_links (user_id);
+CREATE UNIQUE INDEX uq_user_accounts_provider_identifier
+    ON user_accounts (user_id, provider, lower(identifier));
+CREATE INDEX idx_user_accounts_user ON user_accounts (user_id, provider);
 
 
 3. UI & UX Design Specification
@@ -195,19 +199,21 @@ Built for fast approvals and safe network control.
   ⚬ History of every automated script run (triggered by Raiden or scheduled), stdout/summary JSON, credits calculated, and any auth/cookie expiration alerts for Khan Academy or Keybr.
 6. Users & Linked Accounts (/admin/users)
   ⚬ List every user (admin and user) with role, username/email, display name, and last login.
-  ⚬ Attach, edit, or remove external account links for a user: a provider slug (e.g. keybr, khan_academy), an optional label, and an http(s) URL.
-  ⚬ Each user/provider pair is unique; saving an existing provider updates that link. Link changes are written to audit_logs.
-  ⚬ The Keybr profile link configured here for a user is the account the Keybr checker reads for that user; the legacy household-wide keybr.profile_url setting is no longer used.
+  ⚬ Attach, edit, or remove any number of external accounts per user: provider slug (e.g. keybr, khan_academy, lichess), optional label, identifier (profile URL or username), and for Khan Academy a write-only session-cookie secret.
+  ⚬ Multiple accounts per provider are allowed. Each account is edited/removed by account id; duplicate (user, provider, identifier) pairs are rejected. Changes are written to audit_logs, without secret values.
+  ⚬ The Keybr/Khan/Lichess accounts configured here are what the auto-checker reads for that user; the legacy household-wide keybr.profile_url setting and global Khan cookie file are no longer used.
 
-4. Automated Verification Flow (Keybr & Khan Academy)
+4. Automated Verification Flow (multi-account loop: Keybr, Khan Academy, Lichess, ...)
 
-1. Trigger: Raiden clicks Check My Work (Auto) in the UI -> POST /api/automation/run with { providers: ["keybr", "khan_academy"] }.
+1. Trigger: Raiden clicks Check My Work (Auto) in the UI -> POST /api/automation/run; the server runs every active linked account for the signed-in user.
 2. Job Execution: Backend creates a run record and dispatches a lightweight worker script (Python/Playwright or API client depending on provider) inside a container.
 3. Provider Checks & Deduplication:
-  ⚬ Account Resolution: each provider account is resolved from the run's user, not from a global setting. The Keybr checker reads the `user_links` row for that user with `provider = 'keybr'` (managed at /admin/users). If the user has no keybr link, the Keybr check fails with "No Keybr profile link configured for this user" and the normal fallback message is shown.
-  ⚬ Keybr: Checks today's logged practice time/lessons on the user's linked Keybr profile since last_synced_at.
-  ⚬ Khan Academy: Checks today's completed minutes/exercises/skills.
-  ⚬ Idempotency: Compares against evidence_json / day watermark in PostgreSQL so clicking the button twice never double-awards credits for the same work.
+  ⚬ Account Resolution: the runner loads every active `user_accounts` row for the run's user and dispatches each account to the adapter for its provider. Providers with configured work types but no linked account are reported as skipped; a user with no active accounts gets a clear failed-run message.
+  ⚬ Keybr: each linked profile URL is scraped for today's cumulative practice time; delta is computed against that account's own watermark (1 credit/minute, user daily cap shared across accounts).
+  ⚬ Khan Academy: each linked account has its own encrypted session cookies; the crawler opens `/profile/me/progress` in that account's isolated context and reads today's Exercise sessions per course, comparing against that account's own watermark.
+  ⚬ Lichess: each linked username is read from the public Lichess games API; finished non-correspondence games today count toward the existing chess work type (1 credit per 5-minute block, user daily cap shared).
+  ⚬ Failure isolation: an expired Khan session, invalid link, or provider error affects only that account; the other accounts are still checked.
+  ⚬ Idempotency: per-account `provider_watermarks (work_type_id, user_account_id)` and submission evidence prevent clicking the button twice from double-awarding the same work.
 4. Entry Creation:
   ⚬ Calculates credits using the active work_types mapping.
   ⚬ Inserts a work_submissions row with source = 'AUTO_SCRIPT'.

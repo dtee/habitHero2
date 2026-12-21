@@ -48,7 +48,7 @@ export async function buildDesiredRules(): Promise<DesiredRules> {
     );
     const activeBypass = await one(
       `SELECT 1 FROM manual_bypass
-       WHERE group_id = $1 AND status = 'ACTIVE' AND ends_at > now()`,
+       WHERE group_id = $1 AND status = 'ACTIVE' AND (ends_at IS NULL OR ends_at > now())`,
       [group.id]
     );
 

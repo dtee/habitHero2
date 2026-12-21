@@ -21,8 +21,11 @@ psql "$DATABASE_URL" -f server/src/db/schema.sql
 # Existing password-auth database: apply the OIDC migration once
 psql "$DATABASE_URL" -f server/src/db/migrations/001-oidc-auth.sql
 
+# Existing single-link database: apply the multi-account migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/002-user-accounts.sql
+
 # Seed initial data (work types, packages, whitelist)
-cd server && npx tsx src/db/seed.ts
+npx tsx server/src/db/seed.ts
 
 # Development (two terminals)
 npm run dev:server   # Express API on :3000
@@ -76,7 +79,11 @@ login using OpenID Connect Authorization Code Flow with PKCE (`S256`):
 6. `POST /auth/logout` destroys the local session and clears the cookie.
 
 Integration credentials (AdGuard, OPNsense, Browserless) are stored in the `settings` table, editable via `/admin/settings` — not in env files.
-Per-user external accounts (e.g. Raiden's Keybr profile URL used by the auto-checker) are stored in `user_links` and editable via `/admin/users`.
+Per-user external accounts are stored in `user_accounts` and editable via `/admin/users`. A user may link multiple accounts per provider (multiple Keybr profiles, multiple Khan Academy accounts, multiple Lichess usernames). Each account has its own watermark; "Check My Work" loops over all active accounts of the signed-in user and reports each result separately.
+
+- **Keybr**: add the profile URL (public page).
+- **Khan Academy**: add a username/profile URL for reference plus that account's session cookies JSON. Cookies are encrypted at rest and never returned by the API; refresh them in `/admin/users` when the check reports an expired session.
+- **Lichess**: add the Lichess username (checked through the public Lichess games API; the existing chess work type becomes `HYBRID`, 1 credit per 5-minute block).
 
 ## Architecture
 
@@ -84,12 +91,13 @@ Per-user external accounts (e.g. Raiden's Keybr profile URL used by the auto-che
 specs/                    # Product & technical specifications
 server/                   # Express + TypeScript backend
   src/db/schema.sql       # Fresh PostgreSQL schema (source of truth)
+  src/db/migrations/      # Incremental database migrations
   src/db/seed.ts          # Idempotent seed data
   src/api/routes.ts       # All REST endpoints
   src/auth/               # OIDC login/callback/logout routes
   src/services/           # Credit ledger, OIDC/auth, AdGuard, OPNsense, settings
   src/enforcement/        # RuleBuilder, SyncService, scheduler
-  src/crawlers/           # Keybr + Khan Academy scrapers, watermark engine
+  src/crawlers/           # Provider adapters (Keybr, Khan Academy, Lichess) + account loop
 web/                      # React + Vite + Tailwind frontend
   src/pages/              # Kid portal, admin console
 ```
