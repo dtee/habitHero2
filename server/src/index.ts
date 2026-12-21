@@ -5,11 +5,15 @@
 import express from 'express';
 import session from 'express-session';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { sessionStore } from './services/store.js';
 import routes from './api/routes.js';
 import { startScheduler } from './enforcement/scheduler.js';
 import { bootSync } from './enforcement/sync.js';
 import { closePool } from './db/pool.js';
+
+// ESM has no __dirname; derive it from the module URL.
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = express();
 const PORT = Number(process.env.PORT ?? 3000);
@@ -38,9 +42,13 @@ app.get('/health', (_req, res) => {
 // All API routes
 app.use(routes);
 
-// Serve built frontend in production
+// Serve built frontend in production.
+// Resolve web/dist relative to THIS FILE, not process.cwd(): in Docker the
+// app sits at /app with the server at /app/server and the web build at
+// /app/web/dist, so cwd-relative '../web/dist' would resolve to /web/dist
+// (missing). __dirname is stable across both layouts (local dev and Docker).
 if (process.env.NODE_ENV === 'production') {
-  const webDist = path.join(process.cwd(), '..', 'web', 'dist');
+  const webDist = path.join(__dirname, '..', '..', 'web', 'dist');
   app.use(express.static(webDist));
   app.get('*', (_req, res) => {
     res.sendFile(path.join(webDist, 'index.html'));

@@ -8,7 +8,6 @@ WORKDIR /app
 
 # Household timezone (overridable at runtime with -e TZ=...)
 ENV TZ=America/Los_Angeles
-ENV NODE_ENV=production
 
 # 1. Dependency layer — cached unless package manifests change.
 #    Workspaces: copy root + each workspace manifest together so
@@ -17,8 +16,9 @@ COPY package.json package-lock.json ./
 COPY server/package.json ./server/
 COPY web/package.json ./web/
 
-# Install all deps (incl. dev) so TypeScript + Vite can build, then drop
-# the dev-only packages to keep the final image lean.
+# Install ALL deps (incl. dev) so TypeScript + Vite can build.
+# NOTE: NODE_ENV must NOT be 'production' here — npm would skip
+# devDependencies and `tsc`/`vite` would be missing (exit 127).
 RUN npm ci
 
 # 2. Build layer — compile the server (tsc) and the web app (vite).
@@ -29,6 +29,9 @@ RUN npm run build
 
 # 3. Runtime layer — prune dev dependencies, keep only production deps.
 RUN npm prune --omit=dev
+
+# Now that the build is done and dev deps are pruned, mark production.
+ENV NODE_ENV=production
 
 # 4. App code the server needs at runtime.
 #    NOTE: index.ts serves ../web/dist relative to process.cwd(), so the
