@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import { getMe, logout } from '../api';
 
 interface MeData {
@@ -57,6 +57,9 @@ export default function KidHome() {
 
   if (error) return <div className="p-4 text-red-600">{error}</div>;
   if (!data) return <div className="p-4">Loading...</div>;
+
+  // Admins never check work or redeem credits: send them to the admin console.
+  if (data.user.role === 'admin') return <Navigate to="/admin" replace />;
 
   const isUnlocked = !!data.activePass && new Date(data.activePass.endsAt) > new Date();
   const isBypassed =
