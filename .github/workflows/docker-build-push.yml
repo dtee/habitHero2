@@ -63,9 +63,14 @@ jobs:
           fi
 
       # Step 5: Build the Docker image
+      # NOTE: image name is 'habit-hero2' (NOT 'habit-hero'). The name
+      # 'habit-hero' is already taken by a PRIVATE package owned by the
+      # old dtee/habitHero repo; GHCR ties a package to the repo that
+      # created it, so pushing there from habitHero2 is denied. Using a
+      # unique name lets this repo create and own its own package.
       - name: Build Docker image
         run: |
-          IMAGE=ghcr.io/${{ github.repository_owner }}/habit-hero
+          IMAGE=ghcr.io/${{ github.repository_owner }}/habit-hero2
           docker build -t ${IMAGE}:${{ env.tag }} .
           if [ "${{ env.also_latest }}" == "true" ]; then
             docker tag ${IMAGE}:${{ env.tag }} ${IMAGE}:latest
@@ -74,7 +79,7 @@ jobs:
       # Step 6: Push Docker image to GHCR (version tag, plus latest when applicable)
       - name: Push Docker image
         run: |
-          IMAGE=ghcr.io/${{ github.repository_owner }}/habit-hero
+          IMAGE=ghcr.io/${{ github.repository_owner }}/habit-hero2
           docker push ${IMAGE}:${{ env.tag }}
           if [ "${{ env.also_latest }}" == "true" ]; then
             docker push ${IMAGE}:latest
