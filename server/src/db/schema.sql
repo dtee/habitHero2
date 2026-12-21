@@ -12,6 +12,7 @@ CREATE TABLE users (
     email         TEXT,                                 -- synced from OIDC on every login
     display_name  TEXT NOT NULL,                        -- synced from OIDC name claim
     role          TEXT NOT NULL CHECK (role IN ('admin','user')),
+    force_blackout BOOLEAN NOT NULL DEFAULT false,      -- block all of this user's devices
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_login_at TIMESTAMPTZ
 );
@@ -49,14 +50,40 @@ CREATE TABLE device_groups (
 CREATE TABLE devices (
     id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     group_id          UUID NOT NULL REFERENCES device_groups(id) ON DELETE CASCADE,
+    user_id           UUID REFERENCES users(id) ON DELETE SET NULL,  -- owner (nullable = unassigned)
     name              TEXT NOT NULL,
     mac_address       TEXT UNIQUE,                     -- authoritative identity when set
     ip_address        INET,
-    adguard_client_id TEXT,
+    adguard_client_name TEXT NOT NULL UNIQUE,          -- `hh-<device-name>`, managed in AdGuard
+    force_blackout    BOOLEAN NOT NULL DEFAULT false,  -- per-device block override
     is_active         BOOLEAN NOT NULL DEFAULT true,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+    last_seen_at      TIMESTAMPTZ,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_devices_group ON devices(group_id);
+CREATE INDEX idx_devices_user ON devices(user_id);
+
+-- 2b. Login IP sightings ---------------------------------------------------
+-- One row per (user, IP). Internal LAN sightings can create/update devices;
+-- external and loopback sightings are recorded but never sent to OPNsense
+-- or AdGuard.
+CREATE TABLE device_sightings (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip_address    INET NOT NULL,
+    ip_scope      TEXT NOT NULL CHECK (ip_scope IN ('internal','external')),
+    is_loopback   BOOLEAN NOT NULL DEFAULT false,
+    mac_address   TEXT,
+    device_id     UUID REFERENCES devices(id) ON DELETE SET NULL,
+    source        TEXT NOT NULL CHECK (source IN ('LOGIN','ADMIN')),
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    seen_count    INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (user_id, ip_address)
+);
+CREATE INDEX idx_device_sightings_user_time
+    ON device_sightings (user_id, last_seen_at DESC);
 
 -- 3. Whitelist (accessible during blackout) -----------------------
 CREATE TABLE whitelist_domains (
@@ -145,15 +172,20 @@ CREATE INDEX idx_redemptions_user ON access_redemptions (user_id, status);
 -- or the ledger; expires independently of redemptions.
 CREATE TABLE manual_bypass (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    group_id     UUID NOT NULL REFERENCES device_groups(id) ON DELETE CASCADE,
+    group_id     UUID REFERENCES device_groups(id) ON DELETE CASCADE,  -- legacy group scope
+    user_id      UUID REFERENCES users(id) ON DELETE CASCADE,          -- all devices of a user
+    device_id    UUID REFERENCES devices(id) ON DELETE CASCADE,        -- one device
     requested_by UUID NOT NULL REFERENCES users(id),
     reason       TEXT NOT NULL,
     starts_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     ends_at      TIMESTAMPTZ,                          -- NULL = Forever (until manually ended)
     status       TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','EXPIRED','CANCELLED')),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (ends_at IS NULL OR ends_at > starts_at)
+    CHECK (ends_at IS NULL OR ends_at > starts_at),
+    CHECK ((group_id IS NOT NULL)::int + (user_id IS NOT NULL)::int + (device_id IS NOT NULL)::int = 1)
 );
+CREATE INDEX idx_manual_bypass_user ON manual_bypass(user_id) WHERE status = 'ACTIVE';
+CREATE INDEX idx_manual_bypass_device ON manual_bypass(device_id) WHERE status = 'ACTIVE';
 
 -- 8. Immutable Credit Ledger ---------------------------------------
 -- Append-only: all credit changes go through CreditService, which

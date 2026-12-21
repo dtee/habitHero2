@@ -24,6 +24,9 @@ psql "$DATABASE_URL" -f server/src/db/migrations/001-oidc-auth.sql
 # Existing single-link database: apply the multi-account migration once
 psql "$DATABASE_URL" -f server/src/db/migrations/002-user-accounts.sql
 
+# Existing database: apply the device/AdGuard client migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/004-device-sync.sql
+
 # Seed initial data (work types, packages, whitelist)
 npx tsx server/src/db/seed.ts
 
@@ -113,7 +116,36 @@ See `specs/credit-economy.md` for the full table. Summary:
 ## Enforcement Flow
 
 1. Kid redeems credits → ledger debit + redemption row
-2. Scheduler (30s) activates/expires redemptions
-3. RuleBuilder computes desired AdGuard rules from DB state
-4. SyncService pushes rules to AdGuard Home
-5. Manual bypass (emergency unblock) is a separate state machine — never touches credits
+2. Scheduler (30s) activates/expires redemptions and manual bypasses
+3. RuleBuilder computes per-device desired AdGuard rules from DB state
+4. DeviceSync keeps managed `hh-<device-name>` AdGuard clients in sync
+5. SyncService pushes `$client=<name>` rules to AdGuard Home and verifies the read-back
+6. Manual bypass (emergency unblock) is a separate state machine — never touches credits
+
+## Devices & AdGuard Clients
+
+See `specs/device-management.md` for the full contract. Summary:
+
+- Habit Hero owns device records: owner, group, internal IP, MAC, and a unique
+  `hh-<device-name>` AdGuard client name.
+- Successful logins record the client IP in `device_sightings`. Only internal
+  LAN IPv4 (`10.x`, `172.16-31.x`, `192.168.x`) can register/update a device;
+  the first time that IP is seen for a user, Habit Hero looks up the MAC in
+  OPNsense ARP. External and loopback IPs are recorded but never sent to
+  OPNsense or AdGuard.
+- The OPNsense API key needs the **Diagnostics: ARP Table** privilege for
+  `GET /api/diagnostics/interface/getArp`.
+- Habit Hero creates/updates one AdGuard persistent client per active,
+  configured device using the device MAC and internal IP (multiple clients may
+  share an IP) and generates per-device rules:
+  `@@||domain^$client=<name>` for group whitelist domains and
+  `||*$client=<name>` when the device is blocked. Old group `$ctag` rules are
+  replaced on sync. Manual (non-`hh-`) AdGuard clients are never modified.
+- Admins can configure a device IP manually, block/unblock one device, block all
+  devices of a user, or unblock all devices of a user. Force-block at device,
+  user, or group level wins over passes and bypasses; an active redemption
+  unlocks all of the redeeming user's active devices that are not force-blocked.
+- `/admin/devices` has **Check devices** (read-only comparison against AdGuard
+  clients, live rules, and OPNsense ARP) and **Sync devices to AdGuard**
+  (reconciles managed clients, pushes/verifies rules, removes stale `hh-`
+  clients, and fills missing MACs).

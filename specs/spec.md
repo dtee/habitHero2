@@ -46,11 +46,32 @@ CREATE TABLE device_groups (
 CREATE TABLE devices (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     group_id UUID REFERENCES device_groups(id) ON DELETE SET NULL,
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,   -- owner
     name TEXT NOT NULL,                     -- e.g., "Raiden iPad"
-    mac_address TEXT,                       -- nullable if relying on static IP/tag
-    ip_address INET,
-    adguard_client_id TEXT,
-    is_active BOOLEAN NOT NULL DEFAULT true
+    mac_address TEXT,                       -- resolved from OPNsense ARP for internal IPs
+    ip_address INET,                        -- current internal LAN IP
+    adguard_client_name TEXT NOT NULL UNIQUE, -- e.g., "hh-raiden-ipad"
+    force_blackout BOOLEAN NOT NULL DEFAULT false,
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    last_seen_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Per-user login IP sightings (internal LAN + external; see device-management.md)
+CREATE TABLE device_sightings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip_address INET NOT NULL,
+    ip_scope TEXT NOT NULL CHECK (ip_scope IN ('internal','external')),
+    is_loopback BOOLEAN NOT NULL DEFAULT false,
+    mac_address TEXT,
+    device_id UUID REFERENCES devices(id) ON DELETE SET NULL,
+    source TEXT NOT NULL CHECK (source IN ('LOGIN','ADMIN')),
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    seen_count INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (user_id, ip_address)
 );
 
 -- 3. Whitelisted Domains (accessible during blackout)
@@ -181,13 +202,14 @@ Built for fast approvals and safe network control.
 
 1. Overview & Approval Queue (/admin)
   ⚬ Pending Approvals: Table/cards of Raiden’s manual (and any flagged auto) submissions with one-click Approve, Edit Credit & Approve, or Reject (with optional reason).
-  ⚬ Enforcement Status: a single at-a-glance answer to "are we in blackout mode right now?" — a headline (BLOCKED MODE / UNLOCKED), one row per device group with its state (Blocked / Unlocked by pass / Unlocked by emergency bypass) and reason (force_blackout, no active pass, pass name + end time, bypass reason + end time), the last AdGuard push timestamp or its failure, and a Refresh button. Computed from the same desired-rule function the sync pushes, and compared with the rules AdGuard currently holds, so a stale or failed push is visible. Exposed by GET /api/admin/network-status.
+  ⚬ Enforcement Status: a single at-a-glance answer to "are we in blackout mode right now?" — a headline (BLOCKED MODE / UNLOCKED), per-user sections with per-device rows showing each device's state (Blocked / Unlocked by pass / Unlocked by user or device bypass / Force blackout) and reason (device force-block, user force-block, group force-blackout, pass name + end time, bypass reason + end time), the last AdGuard push timestamp or its failure, and a Refresh button. Computed from the same per-device desired rules the sync pushes, and compared with the rules AdGuard currently holds, so a stale or failed push is visible. Exposed by GET /api/admin/network-status. Admins can block/unblock one device or all devices of a user.
   ⚬ Live Network Status: Current state of AdGuard Home sync, OPNsense API connectivity, and active unlock timers.
   ⚬ Quick Override: Buttons to Grant 15m Bonus, Force Blackout Now, or Manual Bypass (1 hr) with automatic expiration.
 2. Device Groups & Enforcement (/admin/devices)
-  ⚬ Create/edit device groups (e.g., Raiden Devices).
-  ⚬ Assign devices (name, IP, MAC, AdGuard client ID) to a group.
-  ⚬ Toggle block state manually and view last successful sync timestamp with AdGuard Home / OPNsense.
+  ⚬ Habit Hero stores devices (owner, name, internal IP, MAC, group, `hh-<device-name>` AdGuard client name) and configures AdGuard clients itself.
+  ⚬ Device IPs are learned from logins (internal LAN only; MAC looked up in OPNsense ARP on the first sighting for that user); external login IPs are recorded per user without OPNsense or AdGuard lookup. Admins can also add/edit a device and configure its internal IP.
+  ⚬ Per device: Block / Unblock (force-block or timed/forever bypass). Per user: Block all devices / Unblock all devices.
+  ⚬ Check devices compares Habit Hero with live AdGuard clients/rules and OPNsense ARP; Sync devices to AdGuard reconciles managed `hh-` clients and pushes rules. Does not touch manual AdGuard clients.
 3. Blackout Whitelist Manager (/admin/whitelist)
   ⚬ Manage domains that stay accessible during blackout (pre-seeded with khanacademy.org, lichess.org, chess.com, keybr.com).
   ⚬ Group by category (Education, Chess, Typing), add/remove/toggle individual domains, and include a Sync to AdGuard Now button that pushes the exact rule set (@@||domain^$client=...) to AdGuard Home.
@@ -225,16 +247,23 @@ Built for fast approvals and safe network control.
 5. Key Integration Contract (AdGuard Home & OPNsense)
 
 ⚬ AdGuard Home Sync (10.22.33.2):
-  ⚬ During Blackout (is_blocked = true): Push allow rules (@@||domain^$ctag=raiden or client-scoped) for every enabled row in whitelist_domains, followed by a catch-all block rule for the target client/group.
-  ⚬ During Unlocked Window (is_blocked = false): Disable/remove the catch-all block rule for the target group (keeping global ad/malware blocking active).
+  ⚬ Habit Hero manages one persistent AdGuard client per active, configured device, named `hh-<device-name>` (sanitized, unique) with `ids` = device MAC + internal LAN IP and `use_global_settings = true`. Multiple clients may share an IP; rules target the client by name.
+  ⚬ Per-device rules use `$client=<client_name>`: allow rules `@@||domain^$client=<name>` for the device group's enabled whitelist domains, and a catch-all block rule `||*$client=<name>` when the device is effectively blocked. Legacy group `$ctag` block/allow rules are no longer generated.
+  ⚬ Effective block: force-block at device, owner user, or group level wins; otherwise a device is unlocked by an active redemption for its owner or an active bypass targeting the device, owner user, or group. Redemptions unlock all of the user's active devices (except force-blocked ones).
+  ⚬ Per-device and per-user force-blocks and bypasses: `devices.force_blackout`, `users.force_blackout`, and `manual_bypass` scoped to `device_id`, `user_id`, or legacy `group_id`.
+  ⚬ Sync ordering: add/update desired `hh-` clients, push and verify rules, then delete stale `hh-` clients. Manual/unmanaged AdGuard clients are untouched.
 ⚬ Scheduler Loop: A background worker ticks every 30–60 seconds:
   ⚬ Activates SCHEDULED redemptions whose starts_at <= now().
   ⚬ Expires ACTIVE redemptions whose ends_at <= now() and re-applies the AdGuard block rule.
+  ⚬ Recomputes desired rules and pushes to AdGuard only when they changed since the last successful push in this process (or the previous push failed); a manual Sync to AdGuard Now forces a push and verifies the read-back.
 ⚬ OPNsense (10.22.33.1):
+  ⚬ Queries `GET /api/diagnostics/interface/getArp` (basic auth; API key needs Diagnostics: ARP Table) to resolve a device MAC for a first-time internal LAN login and to backfill missing MACs on sync. Expired ARP entries are ignored; a conflicting MAC is reported, never overwritten.
   ⚬ Maintains DNS NAT redirect (port 53 -> AdGuard), blocks DoT (853) and QUIC (UDP 443) for managed groups, and exposes firewall alias toggles for hard L3/L4 cutoffs or admin bypasses.
 ⚬ Status Check (read-only, used by /admin):
-  ⚬ GET /api/admin/network-status returns: per-device-group enforcement state (blocked/unlocked + reason), the overall blocked flag, whether the rules AdGuard actually holds match what Habit Hero last wanted (in sync / drifted), the last push timestamp and any push error, and AdGuard/OPNsense reachability.
+  ⚬ GET /api/admin/network-status returns: per-user and per-device enforcement state (actual blocked/unlocked from live AdGuard `$client` rules when reachable, plus desired state and reason), the overall actual blocked flag, whether the rules AdGuard actually holds match what Habit Hero last wanted (in sync / drifted), the last push timestamp and any push error, and AdGuard/OPNsense reachability.
   ⚬ It never mutates state. Drift detection compares the live AdGuard user rules against the desired set built from the DB, so a failed or partial push shows up as "drifted" instead of being silently trusted.
+⚬ Device Check (read-only, used by /admin/devices):
+  ⚬ GET /api/admin/devices/check compares managed `hh-` clients, live rules, and OPNsense ARP per device and reports orphan clients/conflicts. POST /api/admin/devices/sync fills missing MACs, reconciles clients/rules, and removes stale `hh-` clients.
 
 6. Recommended Tech Stack & MVP Milestones
 

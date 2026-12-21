@@ -44,13 +44,16 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 ### Overview (`/admin`)
 - **Approval Queue**: pending submissions (manual + flagged auto) with one-click **Approve / Edit Credit & Approve / Reject (reason)**. Auto-approved work types skip this queue.
 - **Enforcement Status card** (top of page): a single glance answers "are we in blackout mode right now?"
-  - Headline line, green when unlocked and red when blocked:
-    - `BLOCKED MODE — raiden devices blacked out` (or `… — no device groups configured`) when every group is blocked.
-    - `UNLOCKED — raiden devices have internet` when at least one group has a live pass or bypass.
-  - One row per device group: group name, state chip (`Blocked` / `Unlocked by pass` / `Unlocked by emergency bypass`), and the reason (`force_blackout override` / `no active pass or bypass` / `Morning Block until 11:00` / `Emergency: online class until 21:45`).
+  - Headline line, green when unlocked and red when blocked, reflects the **live AdGuard rule state** when AdGuard is reachable (falling back to this server's DB desired state only when it is not):
+    - `BLOCKED MODE — all N devices blocked` when every managed device is blocked.
+    - `PARTIALLY BLOCKED` when some devices are blocked and some unlocked.
+    - `UNLOCKED — internet open for at least one device` when every managed device is unlocked.
+  - Per-user sections with per-device rows: device name, state chip based on the live AdGuard `$client` rule state (`Blocked` / `Unlocked (pass)` / `Unlocked (bypass)` / `Force blackout` / `No AdGuard client`), and the reason (`Device force-block`, `User force-block (all devices)`, `Group force-blackout`, `Morning Block until 11:00`, `Emergency: online class until 21:45`). When this server's DB desired state and live AdGuard state differ, the row explains the mismatch and tells the admin to press Sync to AdGuard Now.
+  - Per-user **Block all** / **Unblock all** actions; per-device **Block** / **Clear block** / **Unblock** actions. Force-block at device, user, or group level wins over passes and bypasses; an individually force-blocked device stays blocked during a user-level bypass.
   - Sync footer: `Rules last pushed <time> ✓` or `Rules NOT pushed (<error>) — last push failed, AdGuard may be stale`.
   - `Refresh` button re-pulls the status without reloading the page.
   - This card is backed by `GET /api/admin/network-status`, which computes the desired rules from the DB (same function the sync pushes to AdGuard) **and** compares them with the rules AdGuard actually has right now.
+  - **Sync to AdGuard Now** always forces reconciliation of managed `hh-` clients and a push of desired per-device rules, reads back AdGuard's live rules to verify them, and reports if another server instance overwrote them. Background scheduler ticks only push when the desired rules changed (or the last push failed), so two instances sharing one AdGuard (dev + prod) do not overwrite each other every 30 seconds.
 - **Network Status card**: AdGuard connectivity (`Connected`/`Unreachable`), OPNsense connectivity, active passes and emergency bypasses with their end times, last sync timestamp.
 - **Quick Override**: Grant 15m Bonus · Force Blackout Now · Emergency Unblock (see below).
 
@@ -72,13 +75,19 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 - Account changes are written to `audit_logs` (`USER_ACCOUNT_CREATED` / `USER_ACCOUNT_UPDATED` / `USER_ACCOUNT_DELETED`) without secret values.
 
 ### Devices (`/admin/devices`) · Whitelist (`/admin/whitelist`) · Rules (`/admin/rules`) · Automation Logs (`/admin/automation`) · Settings (`/admin/settings`)
+- **Devices** (`/admin/devices`):
+  - Habit Hero owns the device list and configures AdGuard itself. Each active, configured device has a persistent AdGuard client named `hh-<device-name>` (sanitized, unique) with its internal LAN IP and MAC, targeted by rules using `$client=<client-name>`. Multiple clients may share an IP.
+  - Logins record the client IP: internal LAN IPv4 (`10.x`, `172.16-31.x`, `192.168.x`) can register/update a device and lookup the MAC in OPNsense ARP on the first sighting for that user; loopback and external IPs are recorded as sightings only (external shown per user) and never looked up in OPNsense or sent to AdGuard.
+  - Add-device form lets admins configure a device for a user, including its internal IP and optional MAC (blank MAC tries OPNsense). Edit/Remove and active toggle.
+  - Per user: external IP(s), **Block all devices** / **Unblock all devices**. Per device: **Block**, **Clear block**, **Unblock** (duration/forever + reason modal), Edit, Remove.
+  - **Check devices** (read-only) compares Habit Hero with live AdGuard clients, live rules, and OPNsense ARP, listing drift/orphans/conflicts. **Sync devices to AdGuard** fills missing MACs, reconciles managed `hh-` clients, pushes/verifies rules, and deletes stale `hh-` clients. Manual AdGuard clients are never modified.
 - As specified in `spec.md` §3.B, plus **Settings**: AdGuard Home base URL + API credential, OPNsense API credential, "Test connection" buttons, household timezone. Per-user accounts/links (Keybr profile URL, etc.) live on `/admin/users`, not in Settings.
 
 ### Emergency Unblock Flow (admin-initiated, e.g. online class)
 1. Admin taps **Emergency Unblock** on `/admin`.
-2. Modal: duration preset (15m / 30m / 1h / 3h / 6h / 12h / Forever) or custom, **reason required**, device-group scope. **Forever** stores `manual_bypass.ends_at = NULL`: the bypass stays active until an admin ends it (or force blackout overrides it), so the scheduler never re-blocks automatically.
+2. Modal: choose a target — **all devices of a user** or **one device** (legacy group bypass still supported by the API) — plus duration preset (15m / 30m / 1h / 3h / 6h / 12h / Forever) or custom, and **reason required**. **Forever** stores `manual_bypass.ends_at = NULL`: the bypass stays active until an admin ends it (or force blackout overrides it), so the scheduler never re-blocks automatically.
 3. Creates a `manual_bypass` record — **separate state machine** from credit redemptions: it never debits credits, never appears in the ledger, and is unaffected by redemption expiry.
-4. Sync pushes unblock rules for the scoped group; on expiry it re-applies the block automatically. A Forever bypass has no expiry and is never expired by the scheduler.
+4. Sync pushes unblock rules for the targeted device(s) (editing that device's `$client` rule); on expiry it re-applies the block automatically. A Forever bypass has no expiry and is never expired by the scheduler. Creating a bypass clears the force-block on that same target only.
 5. Logged on the calendar day view so admin sees why internet was open.
 
 ## 3. Automated Credit Check — watermark-delta contract

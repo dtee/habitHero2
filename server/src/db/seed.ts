@@ -8,6 +8,7 @@
  */
 import './env.js';
 import { pool, query } from './pool.js';
+import { generateClientName } from '../services/deviceIdentity.js';
 
 const ADGUARD_URL = process.env.ADGUARD_URL ?? 'https://adguard.toptee.win/';
 const OPNSENSE_URL = process.env.OPNSENSE_URL ?? 'https://opnsense.toptee.win/';
@@ -54,16 +55,35 @@ async function seed() {
   const groupId = group.rows[0].id;
 
   const devices = [
-    { name: 'Raiden Lenovo Go', mac: '44:67:52:03:df:8b', ip: '10.22.33.140', adguard: '10.22.33.140' },
-    { name: 'Raiden iPad', mac: null, ip: null, adguard: null },
-    { name: 'Raiden Chromebook', mac: null, ip: null, adguard: null },
+    { name: 'Raiden Lenovo Go', mac: '44:67:52:03:df:8b', ip: '10.22.33.140' },
+    { name: 'Raiden iPad', mac: null, ip: null },
+    { name: 'Raiden Chromebook', mac: null, ip: null },
   ];
+  const existingNames = await query<{ adguard_client_name: string }>(
+    `SELECT adguard_client_name FROM devices`
+  );
+  const takenClientNames = new Set(existingNames.rows.map((r) => r.adguard_client_name));
   for (const d of devices) {
+    const existing = await query<{ id: string }>(
+      `SELECT id FROM devices WHERE name = $1`,
+      [d.name]
+    );
+    if (existing.rows[0]) {
+      if (kid.rows[0]) {
+        await query(
+          `UPDATE devices SET user_id = COALESCE(user_id, $2) WHERE id = $1`,
+          [existing.rows[0].id, kid.rows[0].id]
+        );
+      }
+      continue;
+    }
+    const clientName = generateClientName(d.name, takenClientNames);
+    takenClientNames.add(clientName);
     await query(
-      `INSERT INTO devices (group_id, name, mac_address, ip_address, adguard_client_id)
-       SELECT $1, $2, $3, $4::inet, $5
-       WHERE NOT EXISTS (SELECT 1 FROM devices WHERE name = $2)`,
-      [groupId, d.name, d.mac, d.ip, d.adguard]
+      `INSERT INTO devices
+         (group_id, user_id, name, mac_address, ip_address, adguard_client_name)
+       VALUES ($1, $2, $3, $4, $5::inet, $6)`,
+      [groupId, kid.rows[0]?.id ?? null, d.name, d.mac, d.ip, clientName]
     );
   }
 

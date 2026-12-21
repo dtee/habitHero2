@@ -1,81 +1,238 @@
 /**
  * RuleBuilder — computes the desired AdGuard user-rule set from DB state.
  *
- * Desired state = f(device_groups.force_blackout, access_redemptions, manual_bypass, whitelist_domains)
+ * Every eligible device has an AdGuard persistent client named
+ * `devices.adguard_client_name` (`hh-<device-name>`). Rules target that client
+ * with the `$client=` modifier; group `$ctag` rules are no longer generated.
  *
- * Rules:
- *   - Whitelist: every enabled whitelist_domains row → @@||domain^$ctag=<group_ctag>
- *   - Block-all: ||*$ctag=<group_ctag> iff the group is LOCKED
- *   - LOCKED = force_blackout OR (no ACTIVE redemption AND no ACTIVE bypass for the group)
- *   - manual_bypass takes precedence over redemption expiry (separate state machines)
+ * Desired state per eligible device:
+ *   - Whitelist: every enabled whitelist_domains row of the device's group →
+ *     @@||domain^$client=<client_name>
+ *   - Block-all: ||*$client=<client_name> iff the device is force-blocked or has
+ *     no active redemption / device bypass / user bypass / group bypass.
+ *
+ * Force-block precedence:
+ *   device.force_blackout OR owner.force_blackout OR group.force_blackout -> blocked.
  */
-import { query, many, one } from '../db/pool.js';
+import { many, one } from '../db/pool.js';
+import { classifyIp, normalizeIp, normalizeMac } from '../services/deviceIdentity.js';
+
+export interface DeviceRuleState {
+  deviceId: string;
+  deviceName: string;
+  clientName: string;
+  groupId: string;
+  groupName: string;
+  ownerUserId: string | null;
+  eligible: boolean;
+  blocked: boolean;
+  /** True when blocked despite an active pass/bypass (force-block wins). */
+  forceBlocked: boolean;
+  kind:
+    | 'force_device'
+    | 'force_user'
+    | 'force_group'
+    | 'device_bypass'
+    | 'user_bypass'
+    | 'group_bypass'
+    | 'redemption'
+    | 'blocked'
+    | 'unconfigured';
+  reason: string;
+}
 
 export interface DesiredRules {
   rules: string[];
   isBlocked: boolean;
   reason: string;
+  devices: DeviceRuleState[];
+}
+
+export interface DeviceAccessInput {
+  deviceForceBlackout: boolean;
+  userForceBlackout: boolean;
+  groupForceBlackout: boolean;
+  hasActiveRedemption: boolean;
+  hasDeviceBypass: boolean;
+  hasUserBypass: boolean;
+  hasGroupBypass: boolean;
+}
+
+export interface DeviceAccessDecision {
+  blocked: boolean;
+  forceBlocked: boolean;
+  kind:
+    | 'force_device'
+    | 'force_user'
+    | 'force_group'
+    | 'device_bypass'
+    | 'user_bypass'
+    | 'group_bypass'
+    | 'redemption'
+    | 'blocked';
+  reason: string;
+}
+
+export function whitelistRuleForClient(domain: string, clientName: string): string {
+  return `@@||${domain}^$client=${clientName}`;
+}
+
+export function blockRuleForClient(clientName: string): string {
+  return `||*$client=${clientName}`;
+}
+
+/** True when the live rule set currently blocks this managed client. */
+export function rulesBlockClient(rules: string[], clientName: string): boolean {
+  return rules.includes(blockRuleForClient(clientName));
+}
+
+/**
+ * Evaluate a single device's effective access state. Pure function so the
+ * precedence rules can be unit tested without a database.
+ */
+export function evaluateDeviceAccess(input: DeviceAccessInput): DeviceAccessDecision {
+  if (input.deviceForceBlackout) {
+    return { blocked: true, forceBlocked: true, kind: 'force_device', reason: 'Device force-block active' };
+  }
+  if (input.userForceBlackout) {
+    return { blocked: true, forceBlocked: true, kind: 'force_user', reason: 'User force-block active (all devices)' };
+  }
+  if (input.groupForceBlackout) {
+    return { blocked: true, forceBlocked: true, kind: 'force_group', reason: 'Group force-blackout override active' };
+  }
+  if (input.hasDeviceBypass) {
+    return { blocked: false, forceBlocked: false, kind: 'device_bypass', reason: 'Device bypass active' };
+  }
+  if (input.hasUserBypass) {
+    return { blocked: false, forceBlocked: false, kind: 'user_bypass', reason: 'User bypass active (all devices)' };
+  }
+  if (input.hasGroupBypass) {
+    return { blocked: false, forceBlocked: false, kind: 'group_bypass', reason: 'Group bypass active' };
+  }
+  if (input.hasActiveRedemption) {
+    return { blocked: false, forceBlocked: false, kind: 'redemption', reason: 'Active redemption (pass)' };
+  }
+  return { blocked: true, forceBlocked: false, kind: 'blocked', reason: 'No active pass or bypass — blocked' };
+}
+
+interface DeviceRow {
+  id: string;
+  name: string;
+  adguard_client_name: string;
+  group_id: string;
+  group_name: string;
+  group_force_blackout: boolean;
+  user_id: string | null;
+  user_force_blackout: boolean | null;
+  mac_address: string | null;
+  ip_address: string | null;
+  is_active: boolean;
+  device_force_blackout: boolean;
 }
 
 export async function buildDesiredRules(): Promise<DesiredRules> {
-  const groups = await many<{ id: string; name: string; adguard_ctag: string; force_blackout: boolean }>(
-    `SELECT id, name, adguard_ctag, force_blackout FROM device_groups ORDER BY name`
+  const devices = await many<DeviceRow>(
+    `SELECT d.id, d.name, d.adguard_client_name, d.group_id, d.user_id,
+            d.mac_address, host(d.ip_address) AS ip_address, d.is_active,
+            d.force_blackout AS device_force_blackout,
+            dg.name AS group_name, dg.force_blackout AS group_force_blackout,
+            u.force_blackout AS user_force_blackout
+     FROM devices d
+     JOIN device_groups dg ON dg.id = d.group_id
+     LEFT JOIN users u ON u.id = d.user_id
+     WHERE d.is_active = true
+     ORDER BY dg.name, d.name`
   );
 
   const rules: string[] = [];
-  let anyBlocked = false;
+  const states: DeviceRuleState[] = [];
   const reasons: string[] = [];
 
-  for (const group of groups) {
-    const ctag = group.adguard_ctag;
-
-    // Whitelist rules (always pushed, regardless of block state)
+  for (const d of devices) {
+    const clientName = d.adguard_client_name;
+    const normalizedIp = normalizeIp(d.ip_address);
+    const eligible = Boolean(
+      normalizeMac(d.mac_address) || (normalizedIp && classifyIp(normalizedIp)?.isLan)
+    );
     const whitelist = await many<{ domain: string }>(
       `SELECT domain FROM whitelist_domains
        WHERE group_id = $1 AND is_enabled = true
        ORDER BY domain`,
-      [group.id]
+      [d.group_id]
     );
-    for (const w of whitelist) {
-      rules.push(`@@||${w.domain}^$ctag=${ctag}`);
+
+    const activeRedemption = d.user_id
+      ? await one(
+          `SELECT 1 FROM access_redemptions
+           WHERE user_id = $1 AND status = 'ACTIVE' AND ends_at > now()
+           LIMIT 1`,
+          [d.user_id]
+        )
+      : undefined;
+    const deviceBypass = await one(
+      `SELECT 1 FROM manual_bypass
+       WHERE device_id = $1 AND status = 'ACTIVE' AND (ends_at IS NULL OR ends_at > now())
+       LIMIT 1`,
+      [d.id]
+    );
+    const userBypass = d.user_id
+      ? await one(
+          `SELECT 1 FROM manual_bypass
+           WHERE user_id = $1 AND status = 'ACTIVE' AND (ends_at IS NULL OR ends_at > now())
+           LIMIT 1`,
+          [d.user_id]
+        )
+      : undefined;
+    const groupBypass = await one(
+      `SELECT 1 FROM manual_bypass
+       WHERE group_id = $1 AND status = 'ACTIVE' AND (ends_at IS NULL OR ends_at > now())
+       LIMIT 1`,
+      [d.group_id]
+    );
+
+    const decision = evaluateDeviceAccess({
+      deviceForceBlackout: d.device_force_blackout,
+      userForceBlackout: d.user_force_blackout === true,
+      groupForceBlackout: d.group_force_blackout,
+      hasActiveRedemption: Boolean(activeRedemption),
+      hasDeviceBypass: Boolean(deviceBypass),
+      hasUserBypass: Boolean(userBypass),
+      hasGroupBypass: Boolean(groupBypass),
+    });
+
+    if (eligible) {
+      for (const w of whitelist) {
+        rules.push(whitelistRuleForClient(w.domain, clientName));
+      }
+      if (decision.blocked) {
+        rules.push(blockRuleForClient(clientName));
+      }
     }
 
-    // Determine block state for this group
-    const activeRedemption = await one(
-      `SELECT 1 FROM access_redemptions
-       WHERE group_id = $1 AND status = 'ACTIVE' AND ends_at > now()`,
-      [group.id]
-    );
-    const activeBypass = await one(
-      `SELECT 1 FROM manual_bypass
-       WHERE group_id = $1 AND status = 'ACTIVE' AND (ends_at IS NULL OR ends_at > now())`,
-      [group.id]
-    );
+    const state: DeviceRuleState = {
+      deviceId: d.id,
+      deviceName: d.name,
+      clientName,
+      groupId: d.group_id,
+      groupName: d.group_name,
+      ownerUserId: d.user_id,
+      eligible,
+      blocked: decision.blocked,
+      forceBlocked: decision.forceBlocked,
+      kind: eligible ? decision.kind : 'unconfigured',
+      reason: eligible ? decision.reason : 'No internal IP or MAC — no AdGuard client',
+    };
+    states.push(state);
 
-    const shouldBlock = group.force_blackout || (!activeRedemption && !activeBypass);
-
-    if (shouldBlock) {
-      rules.push(`||*$ctag=${ctag}`);
-      anyBlocked = true;
-      if (group.force_blackout) {
-        reasons.push(`${group.name}: force_blackout override active`);
-      } else if (!activeRedemption && activeBypass) {
-        reasons.push(`${group.name}: emergency bypass active`);
-      } else {
-        reasons.push(`${group.name}: no active pass or bypass — blackout`);
-      }
-    } else {
-      if (activeBypass) {
-        reasons.push(`${group.name}: emergency bypass active`);
-      } else {
-        reasons.push(`${group.name}: redemption active — internet unlocked`);
-      }
+    if (eligible) {
+      reasons.push(`${d.name}: ${state.reason}`);
     }
   }
 
   return {
     rules,
-    isBlocked: anyBlocked,
+    isBlocked: states.some((s) => s.eligible && s.blocked),
     reason: reasons.join('; '),
+    devices: states,
   };
 }

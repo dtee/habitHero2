@@ -1,11 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { getSubmissions, approveSubmission, rejectSubmission, getNetworkStatus, createBypass, getDevices, forceBlackout, syncAdguard } from '../api';
+import {
+  getSubmissions,
+  approveSubmission,
+  rejectSubmission,
+  getNetworkStatus,
+  createBypass,
+  getDevices,
+  forceBlackout,
+  syncAdguard,
+} from '../api';
+
+interface BypassTarget {
+  type: 'user' | 'device';
+  id: string;
+  label: string;
+}
 
 export default function AdminOverview() {
   const [submissions, setSubmissions] = useState<any[]>([]);
   const [network, setNetwork] = useState<any>(null);
+  const [deviceData, setDeviceData] = useState<any>({ users: [], devices: [] });
   const [bypassModal, setBypassModal] = useState(false);
+  const [bypassTarget, setBypassTarget] = useState<BypassTarget | null>(null);
   const [bypassDuration, setBypassDuration] = useState('30');
   const [bypassReason, setBypassReason] = useState('');
   const [bypassError, setBypassError] = useState('');
@@ -13,7 +30,8 @@ export default function AdminOverview() {
   const [syncBusy, setSyncBusy] = useState(false);
   const [message, setMessage] = useState('');
 
-  const anyForce = network?.enforcement?.groups?.some((g: any) => g.state === 'force') ?? false;
+  const anyGroupForce =
+    network?.enforcement?.devices?.some((d: any) => d.kind === 'force_group') ?? false;
 
   const refreshNetwork = async () => {
     try {
@@ -22,9 +40,19 @@ export default function AdminOverview() {
     } catch (err: any) { setMessage(`Error: ${err.message}`); }
   };
 
+  const refreshDeviceData = async () => {
+    try {
+      const res = await getDevices();
+      setDeviceData({ users: res.users ?? [], devices: res.devices ?? [] });
+    } catch {
+      /* keep prior list */
+    }
+  };
+
   useEffect(() => {
     getSubmissions().then(res => setSubmissions(res.submissions)).catch(console.error);
     getNetworkStatus().then(setNetwork).catch(console.error);
+    refreshDeviceData();
   }, []);
 
   const handleApprove = async (id: string) => {
@@ -43,42 +71,79 @@ export default function AdminOverview() {
     } catch (err: any) { setMessage(err.message); }
   };
 
+  const targets = [
+    ...(deviceData.users ?? []).map((u: any) => ({
+      type: 'user' as const,
+      id: u.id,
+      label: `All devices of ${u.display_name}`,
+    })),
+    ...(deviceData.devices ?? []).map((d: any) => ({
+      type: 'device' as const,
+      id: d.id,
+      label: `Device: ${d.name}`,
+    })),
+  ];
+
+  const openBypass = (target?: BypassTarget) => {
+    setBypassError('');
+    setBypassReason('');
+    setBypassDuration('30');
+    setBypassTarget(target ?? targets[0] ?? null);
+    setBypassModal(true);
+  };
+
   const handleBypass = async () => {
     setBypassError('');
+    if (!bypassTarget) {
+      setBypassError('Choose a user or device to unblock');
+      return;
+    }
     try {
-      const devices = await getDevices();
-      const groupId = devices.devices?.[0]?.group_id;
-      if (!groupId) { setBypassError('No device group found'); return; }
-      const fresh = await getNetworkStatus();
-      const targetGroup = fresh.enforcement?.groups?.find((g: any) => g.id === groupId);
-      if (targetGroup?.state === 'force') {
-        await forceBlackout(false, groupId);
-      }
       const forever = bypassDuration === 'forever';
       const minutes = forever ? null : Number(bypassDuration);
-      const res = await createBypass(groupId, minutes, bypassReason);
+      const target =
+        bypassTarget.type === 'user'
+          ? { userId: bypassTarget.id }
+          : { deviceId: bypassTarget.id };
+      const res = await createBypass(target, minutes, bypassReason);
       setMessage(
         forever
-          ? 'Emergency bypass active forever — internet will not be blocked again until it is ended.'
-          : `Emergency bypass active until ${new Date(res.endsAt).toLocaleTimeString()}`
+          ? `${bypassTarget.label} unlocked forever — it will stay unlocked until blocked again.`
+          : `${bypassTarget.label} unlocked until ${new Date(res.endsAt).toLocaleTimeString()}`
       );
       setBypassModal(false);
       setBypassReason('');
       setBypassError('');
-      getNetworkStatus().then(setNetwork);
+      await refreshNetwork();
     } catch (err: any) { setBypassError(err.message); }
   };
 
   const handleForceBlackout = async () => {
-    const nextEnabled = !anyForce;
+    const nextEnabled = !anyGroupForce;
     setForceBusy(true);
     try {
       await forceBlackout(nextEnabled);
       const res = await getNetworkStatus();
       setNetwork(res);
-      setMessage(nextEnabled ? 'Force blackout ON — all groups blocked.' : 'Force blackout cleared.');
+      setMessage(nextEnabled ? 'Force blackout ON — all groups blocked.' : 'Group force blackout cleared.');
     } catch (err: any) { setMessage(err.message); }
     finally { setForceBusy(false); }
+  };
+
+  const handleUserBlock = async (userId: string, name: string, enabled: boolean) => {
+    try {
+      await forceBlackout(enabled, { userId });
+      await refreshNetwork();
+      setMessage(enabled ? `Blocked all devices of ${name}.` : `Cleared force-block for ${name}.`);
+    } catch (err: any) { setMessage(err.message); }
+  };
+
+  const handleDeviceBlock = async (deviceId: string, name: string, enabled: boolean) => {
+    try {
+      await forceBlackout(enabled, { deviceId });
+      await refreshNetwork();
+      setMessage(enabled ? `Blocked ${name}.` : `Cleared force-block for ${name}.`);
+    } catch (err: any) { setMessage(err.message); }
   };
 
   const handleSyncAdguard = async () => {
@@ -87,10 +152,19 @@ export default function AdminOverview() {
       await syncAdguard();
       const res = await getNetworkStatus();
       setNetwork(res);
-      setMessage('Rules pushed to AdGuard.');
+      setMessage(
+        res.enforcement?.inSync === false
+          ? 'Devices/rules pushed, but AdGuard rules still differ — another server may have overwritten them.'
+          : 'Devices and rules pushed to AdGuard and verified.'
+      );
     } catch (err: any) { setMessage(err.message); }
     finally { setSyncBusy(false); }
   };
+
+  const deviceCount = network?.enforcement?.deviceCount ?? 0;
+  const anyBlocked = network?.enforcement?.anyBlocked ?? false;
+  const allBlocked =
+    deviceCount > 0 && (network?.enforcement?.devices ?? []).every((d: any) => d.blocked);
 
   return (
     <div className="max-w-3xl mx-auto p-4 space-y-4">
@@ -107,40 +181,110 @@ export default function AdminOverview() {
         </div>
         {!network?.enforcement ? (
           <p className="text-sm text-gray-500">Loading…</p>
-        ) : network.enforcement.anyBlocked ? (
+        ) : deviceCount === 0 ? (
+          <p className="text-lg font-bold text-yellow-700">⚠️ No devices managed yet</p>
+        ) : allBlocked ? (
           <p className="text-lg font-bold text-red-700">
-            🔒 BLOCKED MODE —{' '}
-            {network.enforcement.groupCount === 0
-              ? 'no device groups configured'
-              : network.enforcement.groups.map((g: any) => g.name).join(', ')}{' '}
-            {network.enforcement.anyBlocked ? '' : ''}
+            🔒 BLOCKED MODE — all {deviceCount} device{deviceCount === 1 ? '' : 's'} blocked
           </p>
-        ) : network.enforcement.groupCount === 0 ? (
-          <p className="text-lg font-bold text-yellow-700">⚠️ No device groups configured</p>
+        ) : anyBlocked ? (
+          <p className="text-lg font-bold text-orange-700">
+            ⚠️ PARTIALLY BLOCKED — some devices are blocked
+          </p>
         ) : (
-          <p className="text-lg font-bold text-green-700">🌐 UNLOCKED — internet open for at least one group</p>
+          <p className="text-lg font-bold text-green-700">
+            🌐 UNLOCKED — internet open for at least one device
+          </p>
         )}
-        {network?.enforcement?.groups?.length > 0 && (
-          <ul className="text-sm mt-2 space-y-1">
-            {network.enforcement.groups.map((g: any) => (
-              <li key={g.id} className="flex justify-between gap-2">
-                <span className="font-medium">{g.name}</span>
-                <span className={`text-xs px-2 py-0.5 rounded shrink-0 ${
-                  g.state === 'pass' ? 'bg-green-100 text-green-800'
-                  : g.state === 'bypass' ? 'bg-yellow-100 text-yellow-800'
-                  : g.state === 'force' ? 'bg-red-100 text-red-800'
-                  : 'bg-red-100 text-red-800'
-                }`}>
-                  {g.state === 'pass' ? 'Unlocked (pass)'
-                    : g.state === 'bypass' ? 'Unlocked (bypass)'
-                    : g.state === 'force' ? 'Force blackout'
-                    : 'Blocked'}
-                </span>
-                <span className="text-xs text-gray-500 text-right max-w-[50%]">{g.detail}</span>
-              </li>
-            ))}
-          </ul>
-        )}
+        {(network?.enforcement?.users ?? []).map((u: any) => (
+          <div key={u.id ?? '__unassigned__'} className="mt-3 border-t pt-2">
+            <div className="flex flex-wrap justify-between items-center gap-2 mb-1">
+              <div className="text-sm font-semibold">
+                {u.name}
+                {u.forceBlackout && (
+                  <span className="ml-2 text-xs bg-red-100 text-red-800 px-2 py-0.5 rounded">
+                    All devices blocked
+                  </span>
+                )}
+              </div>
+              {u.id && (
+                <div className="flex gap-1">
+                  <button
+                    onClick={() => handleUserBlock(u.id, u.name, true)}
+                    className="btn btn-danger text-xs py-1"
+                  >
+                    Block all
+                  </button>
+                  <button
+                    onClick={() => openBypass({ type: 'user', id: u.id, label: `All devices of ${u.name}` })}
+                    className="btn btn-secondary text-xs py-1"
+                  >
+                    Unblock all
+                  </button>
+                </div>
+              )}
+            </div>
+            <ul className="text-sm space-y-1">
+              {u.devices.map((d: any) => {
+                const chipClass = d.blocked
+                  ? 'bg-red-100 text-red-800'
+                  : d.state === 'bypass'
+                    ? 'bg-yellow-100 text-yellow-800'
+                    : 'bg-green-100 text-green-800';
+                const chipLabel =
+                  d.state === 'unconfigured'
+                    ? 'No AdGuard client'
+                    : d.blocked
+                      ? d.kind?.startsWith('force')
+                        ? 'Force blackout'
+                        : 'Blocked'
+                      : d.state === 'pass'
+                        ? 'Unlocked (pass)'
+                        : d.state === 'bypass'
+                          ? 'Unlocked (bypass)'
+                          : 'Unlocked';
+                return (
+                  <li key={d.deviceId} className="bg-gray-50 rounded-lg p-2">
+                    <div className="flex flex-wrap justify-between gap-2">
+                      <span className="font-medium">{d.name}</span>
+                      <div className="flex items-center gap-1">
+                        <span className={`text-xs px-2 py-0.5 rounded shrink-0 ${chipClass}`}>
+                          {chipLabel}
+                        </span>
+                        {d.kind === 'force_device' ? (
+                          <button
+                            onClick={() => handleDeviceBlock(d.deviceId, d.name, false)}
+                            className="btn btn-secondary text-xs py-0.5"
+                          >
+                            Clear block
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handleDeviceBlock(d.deviceId, d.name, true)}
+                            className="btn btn-danger text-xs py-0.5"
+                          >
+                            Block
+                          </button>
+                        )}
+                        <button
+                          onClick={() => openBypass({ type: 'device', id: d.deviceId, label: `Device ${d.name}` })}
+                          className="btn btn-success text-xs py-0.5"
+                        >
+                          Unblock
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-xs text-gray-500 mt-1">
+                      {d.detail}
+                      {' · '}
+                      <code>{d.clientName}</code>
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
         <p className="text-xs mt-2">
           {network?.enforcement?.lastSyncAt ? (
             network.enforcement.lastSyncOk ? (
@@ -179,12 +323,21 @@ export default function AdminOverview() {
         </div>
         {network?.activeRedemptions?.length > 0 && (
           <p className="text-xs text-gray-500 mt-1">
-            Active passes: {network.activeRedemptions.map((r: any) => `${r.package_name} until ${new Date(r.ends_at).toLocaleTimeString()}`).join(', ')}
+            Active passes: {network.activeRedemptions.map((r: any) => `${r.user_name ?? ''} ${r.package_name} until ${new Date(r.ends_at).toLocaleTimeString()}`).join(', ')}
           </p>
         )}
         {network?.activeBypasses?.length > 0 && (
           <p className="text-xs text-yellow-600 mt-1">
-            Emergency bypass: {network.activeBypasses.map((b: any) => `${b.reason} ${b.ends_at ? `until ${new Date(b.ends_at).toLocaleTimeString()}` : 'forever'}`).join(', ')}
+            Emergency bypass: {network.activeBypasses.map((b: any) => {
+              const target = b.target_user_name
+                ? `all devices of ${b.target_user_name}`
+                : b.target_device_name
+                  ? `device ${b.target_device_name}`
+                  : b.target_group_name
+                    ? `group ${b.target_group_name}`
+                    : 'group';
+              return `${target} — ${b.reason} ${b.ends_at ? `until ${new Date(b.ends_at).toLocaleTimeString()}` : 'forever'}`;
+            }).join('; ')}
           </p>
         )}
       </div>
@@ -224,11 +377,11 @@ export default function AdminOverview() {
           <button
             onClick={handleForceBlackout}
             disabled={forceBusy}
-            className={`btn ${anyForce ? 'btn-secondary' : 'btn-danger'}`}
+            className={`btn ${anyGroupForce ? 'btn-secondary' : 'btn-danger'}`}
           >
-            {anyForce ? 'Clear Force Blackout' : 'Force Blackout Now'}
+            {anyGroupForce ? 'Clear Group Blackout' : 'Force Blackout Now'}
           </button>
-          <button onClick={() => { setBypassError(''); setBypassModal(true); }} className="btn btn-secondary">Emergency Unblock</button>
+          <button onClick={() => openBypass()} className="btn btn-secondary">Emergency Unblock</button>
           <Link to="/admin/rules" className="btn btn-secondary">Manage Rules</Link>
           <Link to="/admin/whitelist" className="btn btn-secondary">Whitelist</Link>
           <Link to="/admin/devices" className="btn btn-secondary">Devices</Link>
@@ -251,11 +404,31 @@ export default function AdminOverview() {
           <div className="card border-yellow-400 bg-yellow-50 w-full max-w-md max-h-[90vh] overflow-y-auto">
             <h3 id="bypass-modal-title" className="font-bold mb-2">Emergency Unblock</h3>
             <div className="space-y-2">
-              {anyForce && (
+              {anyGroupForce && (
                 <p className="text-xs text-red-700 bg-red-100 rounded-lg px-2 py-1">
-                  Force blackout is active — activating Emergency Unblock will clear it for this group.
+                  A group force blackout is active — clear it from Quick Actions before a user/device bypass can unlock.
                 </p>
               )}
+              <select
+                value={bypassTarget ? `${bypassTarget.type}:${bypassTarget.id}` : ''}
+                onChange={(e) => {
+                  const found = targets.find((t) => `${t.type}:${t.id}` === e.target.value);
+                  if (found) setBypassTarget(found);
+                }}
+                className="w-full border rounded-lg px-3 py-2 text-sm"
+              >
+                {targets.length === 0 && <option value="">No users or devices</option>}
+                <optgroup label="All devices of a user">
+                  {targets.filter((t) => t.type === 'user').map((t) => (
+                    <option key={`user:${t.id}`} value={`user:${t.id}`}>{t.label}</option>
+                  ))}
+                </optgroup>
+                <optgroup label="One device">
+                  {targets.filter((t) => t.type === 'device').map((t) => (
+                    <option key={`device:${t.id}`} value={`device:${t.id}`}>{t.label}</option>
+                  ))}
+                </optgroup>
+              </select>
               <select value={bypassDuration} onChange={e => setBypassDuration(e.target.value)} className="w-full border rounded-lg px-3 py-2">
                 <option value={15}>15 minutes</option>
                 <option value={30}>30 minutes</option>
@@ -275,8 +448,11 @@ export default function AdminOverview() {
                 autoFocus
               />
               {bypassError && <p role="alert" className="text-sm text-red-600 font-medium">{bypassError}</p>}
+              <p className="text-xs text-gray-500">
+                Individually force-blocked devices stay blocked until their own block is cleared.
+              </p>
               <div className="flex gap-2">
-                <button onClick={handleBypass} disabled={!bypassReason} className="btn btn-primary flex-1">Activate</button>
+                <button onClick={handleBypass} disabled={!bypassReason || !bypassTarget} className="btn btn-primary flex-1">Activate</button>
                 <button onClick={() => { setBypassError(''); setBypassModal(false); }} className="btn btn-secondary flex-1">Cancel</button>
               </div>
             </div>

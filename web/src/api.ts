@@ -88,17 +88,23 @@ export async function createOverride(userId: string, delta: number, reason: stri
   });
 }
 
-export async function createBypass(groupId: string, minutes: number | null, reason: string) {
+export interface AccessTarget {
+  groupId?: string;
+  userId?: string;
+  deviceId?: string;
+}
+
+export async function createBypass(target: AccessTarget, minutes: number | null, reason: string) {
   return api('/api/admin/bypass', {
     method: 'POST',
-    body: JSON.stringify({ groupId, minutes, forever: minutes === null, reason }),
+    body: JSON.stringify({ ...target, minutes, forever: minutes === null, reason }),
   });
 }
 
-export async function forceBlackout(enabled: boolean, groupId?: string) {
+export async function forceBlackout(enabled: boolean, target: AccessTarget = {}) {
   return api('/api/admin/force-blackout', {
     method: 'POST',
-    body: JSON.stringify(groupId ? { groupId, enabled } : { enabled }),
+    body: JSON.stringify({ ...target, enabled }),
   });
 }
 
@@ -148,6 +154,25 @@ export async function saveDevice(data: Record<string, unknown>) {
     method: 'POST',
     body: JSON.stringify(data),
   });
+}
+
+export async function updateDevice(id: string, data: Record<string, unknown>) {
+  return api(`/api/admin/devices/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deleteDevice(id: string) {
+  return api(`/api/admin/devices/${id}`, { method: 'DELETE' });
+}
+
+export async function getDeviceCheck() {
+  return api('/api/admin/devices/check');
+}
+
+export async function syncDevices() {
+  return api('/api/admin/devices/sync', { method: 'POST' });
 }
 
 export async function getAutomationRuns() {

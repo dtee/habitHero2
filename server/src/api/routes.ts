@@ -19,7 +19,17 @@ import {
 } from '../services/userAccounts.js';
 import { runAutoCheck } from '../crawlers/runner.js';
 import { syncEnforcement, getSyncStatus } from '../enforcement/sync.js';
-import { buildDesiredRules } from '../enforcement/ruleBuilder.js';
+import { syncDevicesToAdGuard, getDeviceSyncStatus } from '../enforcement/deviceSync.js';
+import { buildDesiredRules, rulesBlockClient } from '../enforcement/ruleBuilder.js';
+import {
+  DeviceServiceError,
+  type DeviceInput,
+  createDevice,
+  updateDevice,
+  deleteDevice,
+  refreshMissingDeviceMacs,
+} from '../services/devices.js';
+import { checkDevices } from '../services/deviceCheck.js';
 
 const router = express.Router();
 
@@ -93,10 +103,14 @@ router.get('/api/me', wrap(requireAuth, async (req, res) => {
   const bypass = await one<{ ends_at: Date | null; reason: string }>(
     `SELECT mb.ends_at, mb.reason
      FROM manual_bypass mb
-     JOIN device_groups dg ON dg.id = mb.group_id
      WHERE mb.status = 'ACTIVE' AND (mb.ends_at IS NULL OR mb.ends_at > now())
+       AND (
+         mb.user_id = $1
+         OR mb.device_id IN (SELECT id FROM devices WHERE user_id = $1)
+         OR mb.group_id IN (SELECT DISTINCT group_id FROM devices WHERE user_id = $1)
+       )
      ORDER BY mb.ends_at DESC NULLS FIRST LIMIT 1`,
-    []
+    [user.id]
   );
 
   res.json({
@@ -237,7 +251,10 @@ router.post('/api/redemptions', wrap(requireAuth, async (req, res) => {
   const group = await one<{ id: string }>(
     `SELECT dg.id FROM device_groups dg
      JOIN devices d ON d.group_id = dg.id
-     WHERE d.is_active = true LIMIT 1`
+     WHERE d.is_active = true
+     ORDER BY (d.user_id = $1) DESC, dg.name
+     LIMIT 1`,
+    [user.id]
   );
   if (!group) return res.status(500).json({ error: 'no device group configured' });
 
@@ -423,45 +440,115 @@ router.post('/api/admin/overrides', wrap(requireAdmin, async (req, res) => {
 // ---------- Admin: emergency bypass ----------
 router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
-  const { groupId, minutes: rawMinutes, forever: rawForever, reason } = req.body ?? {};
+  const { groupId, userId, deviceId, minutes: rawMinutes, forever: rawForever, reason } = req.body ?? {};
   const forever = rawForever === true || rawMinutes === null || rawMinutes === 'forever';
   const minutes = forever ? null : Number(rawMinutes);
-  if (!groupId || !reason || (!forever && (!Number.isFinite(minutes) || (minutes as number) <= 0))) {
-    return res.status(400).json({ error: 'groupId, positive minutes (or forever), and reason required' });
+  const targets = [groupId, userId, deviceId].filter((v) => typeof v === 'string' && v.length > 0);
+  if (targets.length !== 1) {
+    return res.status(400).json({ error: 'exactly one of groupId, userId, or deviceId is required' });
   }
-  const group = await one<{ id: string }>(`SELECT id FROM device_groups WHERE id = $1`, [groupId]);
-  if (!group) return res.status(404).json({ error: 'group not found' });
+  if (!reason || (!forever && (!Number.isFinite(minutes) || (minutes as number) <= 0))) {
+    return res.status(400).json({ error: 'positive minutes (or forever) and reason required' });
+  }
+  let targetType: 'group' | 'user' | 'device';
+  let targetId: string;
+  let groupName: string | null = null;
+  let userName: string | null = null;
+  let deviceName: string | null = null;
+  if (groupId) {
+    const group = await one<{ id: string; name: string }>(
+      `SELECT id, name FROM device_groups WHERE id = $1`,
+      [groupId]
+    );
+    if (!group) return res.status(404).json({ error: 'group not found' });
+    targetType = 'group';
+    targetId = group.id;
+    groupName = group.name;
+  } else if (userId) {
+    const user = await one<{ id: string; display_name: string }>(
+      `SELECT id, display_name FROM users WHERE id = $1`,
+      [userId]
+    );
+    if (!user) return res.status(404).json({ error: 'user not found' });
+    targetType = 'user';
+    targetId = user.id;
+    userName = user.display_name;
+  } else {
+    const device = await one<{ id: string; name: string }>(
+      `SELECT id, name FROM devices WHERE id = $1`,
+      [deviceId]
+    );
+    if (!device) return res.status(404).json({ error: 'device not found' });
+    targetType = 'device';
+    targetId = device.id;
+    deviceName = device.name;
+  }
+
   const endsAt = forever ? null : new Date(Date.now() + (minutes as number) * 60_000);
-  const bypass = await query<{ id: string }>(
-    `INSERT INTO manual_bypass (group_id, requested_by, reason, starts_at, ends_at, status)
-     VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
-    [group.id, admin.id, reason, endsAt]
-  );
+  // Creating a bypass clears the force-block on the same target only. An
+  // individually force-blocked device stays blocked during a user-level bypass.
+  let bypass;
+  if (targetType === 'group') {
+    await query(`UPDATE device_groups SET force_blackout = false WHERE id = $1`, [targetId]);
+    bypass = await query<{ id: string }>(
+      `INSERT INTO manual_bypass (group_id, requested_by, reason, starts_at, ends_at, status)
+       VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
+      [targetId, admin.id, reason, endsAt]
+    );
+  } else if (targetType === 'user') {
+    await query(`UPDATE users SET force_blackout = false WHERE id = $1`, [targetId]);
+    bypass = await query<{ id: string }>(
+      `INSERT INTO manual_bypass (user_id, requested_by, reason, starts_at, ends_at, status)
+       VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
+      [targetId, admin.id, reason, endsAt]
+    );
+  } else {
+    await query(`UPDATE devices SET force_blackout = false, updated_at = now() WHERE id = $1`, [targetId]);
+    bypass = await query<{ id: string }>(
+      `INSERT INTO manual_bypass (device_id, requested_by, reason, starts_at, ends_at, status)
+       VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
+      [targetId, admin.id, reason, endsAt]
+    );
+  }
   await query(
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'BYPASS_CREATED', $2, $3)`,
-    [admin.id, bypass.rows[0].id, JSON.stringify({ minutes, forever, reason })]
+    [
+      admin.id,
+      bypass.rows[0].id,
+      JSON.stringify({ minutes, forever, reason, targetType, targetId, groupName, userName, deviceName }),
+    ]
   );
   await syncEnforcement();
-  res.json({ ok: true, bypassId: bypass.rows[0].id, endsAt, forever });
+  res.json({
+    ok: true,
+    bypassId: bypass.rows[0].id,
+    endsAt,
+    forever,
+    targetType,
+    groupId: targetType === 'group' ? targetId : undefined,
+    userId: targetType === 'user' ? targetId : undefined,
+    deviceId: targetType === 'device' ? targetId : undefined,
+    targetName: groupName ?? userName ?? deviceName,
+  });
 }));
 
 // ---------- Admin: force blackout (kill-switch, spec.md §3.B.1) ----------
-// Overrides passes AND bypasses for the group: pushes the catch-all block
-// rule regardless of active redemptions. Toggling off restores normal
-// redemption/bypass logic.
+// Overrides passes AND bypasses: pushes the catch-all block rule(s) regardless
+// of active redemptions. Targets all groups (legacy), one group, one user
+// (all their devices), or one device.
 router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
-  const { groupId, enabled } = req.body ?? {};
+  const { groupId, userId, deviceId, enabled } = req.body ?? {};
   const on = enabled ?? true; // default: turn blackout ON
-  let group: { id: string; name: string } | undefined;
-  if (groupId) {
-    const g = await one<{ id: string; name: string }>(`SELECT id, name FROM device_groups WHERE id = $1`, [groupId]);
-    if (!g) return res.status(404).json({ error: 'group not found' });
-    group = g;
-  } else {
+  const targets = [groupId, userId, deviceId].filter((v) => typeof v === 'string' && v.length > 0);
+  if (targets.length > 1) {
+    return res.status(400).json({ error: 'only one of groupId, userId, or deviceId may be given' });
+  }
+
+  if (!groupId && !userId && !deviceId) {
     const groups = await many<{ id: string; name: string }>(`SELECT id, name FROM device_groups ORDER BY name`);
     if (groups.length === 0) return res.status(500).json({ error: 'no device groups configured' });
-    // No groupId: apply to ALL groups (household-wide kill-switch)
+    // No target: apply to ALL groups (household-wide kill-switch)
     await query(`UPDATE device_groups SET force_blackout = $1`, [on]);
     await query(
       `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', 'all', $2)`,
@@ -470,13 +557,43 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
     await syncEnforcement();
     return res.json({ ok: true, scope: 'all', enabled: on, groups: groups.map((g) => g.name) });
   }
-  await query(`UPDATE device_groups SET force_blackout = $1 WHERE id = $2`, [on, group.id]);
+
+  if (groupId) {
+    const g = await one<{ id: string; name: string }>(`SELECT id, name FROM device_groups WHERE id = $1`, [groupId]);
+    if (!g) return res.status(404).json({ error: 'group not found' });
+    await query(`UPDATE device_groups SET force_blackout = $1 WHERE id = $2`, [on, g.id]);
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
+      [admin.id, g.id, JSON.stringify({ enabled: on, targetType: 'group', groupName: g.name })]
+    );
+    await syncEnforcement();
+    return res.json({ ok: true, groupId: g.id, groupName: g.name, enabled: on, targetType: 'group' });
+  }
+
+  if (userId) {
+    const u = await one<{ id: string; display_name: string }>(
+      `SELECT id, display_name FROM users WHERE id = $1`,
+      [userId]
+    );
+    if (!u) return res.status(404).json({ error: 'user not found' });
+    await query(`UPDATE users SET force_blackout = $1 WHERE id = $2`, [on, u.id]);
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
+      [admin.id, u.id, JSON.stringify({ enabled: on, targetType: 'user', userName: u.display_name })]
+    );
+    await syncEnforcement();
+    return res.json({ ok: true, userId: u.id, userName: u.display_name, enabled: on, targetType: 'user' });
+  }
+
+  const d = await one<{ id: string; name: string }>(`SELECT id, name FROM devices WHERE id = $1`, [deviceId]);
+  if (!d) return res.status(404).json({ error: 'device not found' });
+  await query(`UPDATE devices SET force_blackout = $1, updated_at = now() WHERE id = $2`, [on, d.id]);
   await query(
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
-    [admin.id, group.id, JSON.stringify({ enabled: on })]
+    [admin.id, d.id, JSON.stringify({ enabled: on, targetType: 'device', deviceName: d.name })]
   );
   await syncEnforcement();
-  res.json({ ok: true, groupId: group.id, groupName: group.name, enabled: on });
+  res.json({ ok: true, deviceId: d.id, deviceName: d.name, enabled: on, targetType: 'device' });
 }));
 
 // ---------- Admin: whitelist / work types / packages / devices CRUD ----------
@@ -547,22 +664,115 @@ router.post('/api/admin/packages', wrap(requireAdmin, async (req, res) => {
   res.json({ ok: true });
 }));
 
+function sendDeviceServiceError(res: express.Response, err: unknown): boolean {
+  if (err instanceof DeviceServiceError) {
+    res.status(err.status).json({ error: err.message });
+    return true;
+  }
+  return false;
+}
+
 router.get('/api/admin/devices', wrap(requireAdmin, async (_req, res) => {
-  const rows = await many(
-    `SELECT d.*, dg.name AS group_name FROM devices d JOIN device_groups dg ON dg.id = d.group_id ORDER BY dg.name, d.name`
+  const devices = await many(
+    `SELECT d.id, d.group_id, dg.name AS group_name, d.user_id, d.name,
+            u.display_name AS owner_name, u.username AS owner_username,
+            d.mac_address, host(d.ip_address) AS ip_address, d.adguard_client_name,
+            d.force_blackout, d.is_active, d.last_seen_at, d.created_at, d.updated_at
+     FROM devices d
+     JOIN device_groups dg ON dg.id = d.group_id
+     LEFT JOIN users u ON u.id = d.user_id
+     ORDER BY u.display_name NULLS LAST, dg.name, d.name`
   );
-  res.json({ devices: rows });
+  const users = await many(
+    `SELECT id, display_name, username, role, force_blackout FROM users ORDER BY role DESC, display_name`
+  );
+  const groups = await many(
+    `SELECT id, name, force_blackout FROM device_groups ORDER BY name`
+  );
+  const externalIps = await many(
+    `SELECT user_id, host(ip_address) AS ip_address, first_seen_at, last_seen_at, seen_count
+     FROM device_sightings
+     WHERE ip_scope = 'external'
+     ORDER BY user_id, last_seen_at DESC`
+  );
+  res.json({ devices, users, groups, externalIps, deviceSync: getDeviceSyncStatus() });
 }));
 
 router.post('/api/admin/devices', wrap(requireAdmin, async (req, res) => {
-  const { groupId, name, mac, ip, adguardClientId } = req.body ?? {};
-  if (!groupId || !name) return res.status(400).json({ error: 'groupId and name required' });
-  await query(
-    `INSERT INTO devices (group_id, name, mac_address, ip_address, adguard_client_id)
-     VALUES ($1, $2, $3, $4::inet, $5)`,
-    [groupId, name, mac ?? null, ip ?? null, adguardClientId ?? null]
-  );
-  res.json({ ok: true });
+  const admin = (req.session as any).user;
+  const body = req.body ?? {};
+  try {
+    const result = await createDevice(admin.id, {
+      userId: body.userId ?? null,
+      groupId: body.groupId,
+      name: body.name,
+      macAddress: body.macAddress ?? body.mac ?? null,
+      ipAddress: body.ipAddress ?? body.ip ?? null,
+      isActive: body.isActive,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    if (!sendDeviceServiceError(res, err)) throw err;
+  }
+}));
+
+router.patch('/api/admin/devices/:id', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id } = req.params as { id: string };
+  const body = req.body ?? {};
+  const input: DeviceInput = {};
+  if (body.userId !== undefined) input.userId = body.userId;
+  if (body.groupId !== undefined) input.groupId = body.groupId;
+  if (body.name !== undefined) input.name = body.name;
+  if (body.macAddress !== undefined || body.mac !== undefined) {
+    input.macAddress = body.macAddress !== undefined ? body.macAddress : body.mac;
+  }
+  if (body.ipAddress !== undefined || body.ip !== undefined) {
+    input.ipAddress = body.ipAddress !== undefined ? body.ipAddress : body.ip;
+  }
+  if (body.isActive !== undefined) input.isActive = body.isActive;
+  try {
+    const result = await updateDevice(admin.id, id, input);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    if (!sendDeviceServiceError(res, err)) throw err;
+  }
+}));
+
+router.delete('/api/admin/devices/:id', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id } = req.params as { id: string };
+  try {
+    const result = await deleteDevice(admin.id, id);
+    res.json(result);
+  } catch (err) {
+    if (!sendDeviceServiceError(res, err)) throw err;
+  }
+}));
+
+// Read-only comparison of Habit Hero devices vs AdGuard clients/rules and
+// OPNsense ARP. Never mutates state.
+router.get('/api/admin/devices/check', wrap(requireAdmin, async (_req, res) => {
+  const report = await checkDevices();
+  res.json(report);
+}));
+
+// Forced device reconciliation: fill missing MACs from OPNsense, sync managed
+// AdGuard clients, then push/verify rules.
+router.post('/api/admin/devices/sync', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const macBackfill = await refreshMissingDeviceMacs();
+  const sync = await syncDevicesToAdGuard({ force: true, actorId: admin.id });
+  if (!sync.ok) {
+    return res.status(502).json({
+      ok: false,
+      error: sync.error ?? 'Device sync failed',
+      sync,
+      macBackfill,
+    });
+  }
+  const check = await checkDevices();
+  res.json({ ok: true, sync, macBackfill, check });
 }));
 
 // ---------- Admin: users & linked accounts ----------
@@ -760,12 +970,23 @@ router.post('/api/admin/settings/test', wrap(requireAdmin, async (_req, res) => 
 }));
 
 // ---------- Admin: push desired rules to AdGuard ----------
-router.post('/api/admin/sync', wrap(requireAdmin, async (_req, res) => {
-  const result = await syncEnforcement();
+router.post('/api/admin/sync', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const result = await syncDevicesToAdGuard({ force: true, actorId: admin.id });
   if (!result.ok) {
-    return res.status(502).json({ ok: false, error: result.error ?? 'AdGuard sync failed' });
+    return res.status(502).json({
+      ok: false,
+      error: result.error ?? 'AdGuard sync failed',
+      deviceSync: result,
+    });
   }
-  res.json({ ok: true, status: getSyncStatus() });
+  res.json({
+    ok: true,
+    status: getSyncStatus(),
+    skipped: result.skipped ?? false,
+    deviceSync: result,
+    deviceSyncStatus: getDeviceSyncStatus(),
+  });
 }));
 
 // ---------- Admin: network status ----------
@@ -775,7 +996,7 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
   const [adguardOk, opnsenseOk] = await Promise.all([adguard.ping(), opnsense.ping()]);
 
   // Desired rules straight from the DB — same function the sync pushes.
-  let desired = null as { rules: string[]; isBlocked: boolean; reason: string } | null;
+  let desired = null as Awaited<ReturnType<typeof buildDesiredRules>> | null;
   try {
     desired = await buildDesiredRules();
   } catch (err) {
@@ -799,73 +1020,155 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
     }
   }
 
-  // Per-group enforcement state (same logic ruleBuilder uses).
-  const groups = await many<{ id: string; name: string; adguard_ctag: string; force_blackout: boolean }>(
-    `SELECT id, name, adguard_ctag, force_blackout FROM device_groups ORDER BY name`
-  );
-  const groupStatus = [];
-  for (const g of groups) {
-    const redemption = await one<{ package_name: string; ends_at: Date }>(
-      `SELECT ap.name AS package_name, r.ends_at
-       FROM access_redemptions r
-       JOIN access_packages ap ON ap.id = r.package_id
-       WHERE r.group_id = $1 AND r.status = 'ACTIVE' AND r.ends_at > now()
-       ORDER BY r.ends_at DESC LIMIT 1`,
-      [g.id]
-    );
-    const bypass = await one<{ reason: string; ends_at: Date | null }>(
-      `SELECT mb.reason, mb.ends_at
-       FROM manual_bypass mb
-       WHERE mb.group_id = $1 AND mb.status = 'ACTIVE' AND (mb.ends_at IS NULL OR mb.ends_at > now())
-       ORDER BY mb.ends_at DESC NULLS FIRST LIMIT 1`,
-      [g.id]
-    );
-    const blocked = g.force_blackout || (!redemption && !bypass);
-    let state: 'blocked' | 'pass' | 'bypass' | 'force';
-    let detail: string;
-    if (g.force_blackout) {
-      state = 'force';
-      detail = 'Force blackout override active';
-    } else if (redemption) {
-      state = 'pass';
-      detail = `${redemption.package_name} until ${new Date(redemption.ends_at).toLocaleTimeString()}`;
-    } else if (bypass) {
-      state = 'bypass';
-      detail = bypass.ends_at
-        ? `Emergency: ${bypass.reason} until ${new Date(bypass.ends_at).toLocaleTimeString()}`
-        : `Emergency: ${bypass.reason} forever`;
-    } else {
-      state = 'blocked';
-      detail = 'No active pass or bypass — blackout';
-    }
-    groupStatus.push({ id: g.id, name: g.name, ctag: g.adguard_ctag, blocked, state, detail });
-  }
-  const anyBlocked = groupStatus.some(g => g.blocked);
-  const sync = getSyncStatus();
-
   const activeRedemptions = await many(
     `SELECT r.*, ap.name AS package_name, u.display_name AS user_name
      FROM access_redemptions r
      JOIN access_packages ap ON ap.id = r.package_id
      JOIN users u ON u.id = r.user_id
-     WHERE r.status IN ('SCHEDULED','ACTIVE') AND r.ends_at > now()`
+     WHERE r.status IN ('SCHEDULED','ACTIVE') AND r.ends_at > now()
+     ORDER BY r.ends_at DESC`
   );
   const activeBypasses = await many(
-    `SELECT mb.*, u.display_name AS requested_by
-     FROM manual_bypass mb JOIN users u ON u.id = mb.requested_by
+    `SELECT mb.*, u.display_name AS requested_by,
+            tu.display_name AS target_user_name,
+            td.name AS target_device_name,
+            dg.name AS target_group_name
+     FROM manual_bypass mb
+     JOIN users u ON u.id = mb.requested_by
+     LEFT JOIN users tu ON tu.id = mb.user_id
+     LEFT JOIN devices td ON td.id = mb.device_id
+     LEFT JOIN device_groups dg ON dg.id = mb.group_id
      WHERE mb.status = 'ACTIVE' AND (mb.ends_at IS NULL OR mb.ends_at > now())
      ORDER BY mb.ends_at DESC NULLS FIRST`
   );
+  const sync = getSyncStatus();
+  const users = await many<{
+    id: string;
+    display_name: string;
+    username: string | null;
+    force_blackout: boolean;
+  }>(`SELECT id, display_name, username, force_blackout FROM users ORDER BY display_name`);
+  const userById = new Map(users.map((u) => [u.id, u]));
+
+  const redemptionByUser = new Map<string, any>();
+  for (const r of activeRedemptions as any[]) {
+    if (!redemptionByUser.has(r.user_id)) redemptionByUser.set(r.user_id, r);
+  }
+  const bypassByDevice = new Map<string, any>();
+  const bypassByUser = new Map<string, any>();
+  const bypassByGroup = new Map<string, any>();
+  for (const b of activeBypasses as any[]) {
+    if (b.device_id && !bypassByDevice.has(b.device_id)) bypassByDevice.set(b.device_id, b);
+    if (b.user_id && !bypassByUser.has(b.user_id)) bypassByUser.set(b.user_id, b);
+    if (b.group_id && !bypassByGroup.has(b.group_id)) bypassByGroup.set(b.group_id, b);
+  }
+  const describeBypass = (b: any): string => {
+    if (!b) return 'Emergency bypass active';
+    return b.ends_at
+      ? `Emergency: ${b.reason} until ${new Date(b.ends_at).toLocaleTimeString()}`
+      : `Emergency: ${b.reason} forever`;
+  };
+
+  const deviceStatuses = (desired?.devices ?? []).map((d) => {
+    const desiredBlocked = d.blocked;
+    // What AdGuard actually holds right now (when reachable), not just what
+    // this server's DB wants. Two instances sharing one AdGuard can drift.
+    const actualBlocked =
+      d.eligible && liveRules !== null ? rulesBlockClient(liveRules, d.clientName) : null;
+    const blocked = actualBlocked !== null ? actualBlocked : desiredBlocked;
+    let detail = d.reason;
+    if (d.kind === 'force_device') detail = 'Device force-block active';
+    else if (d.kind === 'force_user') detail = 'User force-block active (all devices)';
+    else if (d.kind === 'force_group') detail = 'Group force-blackout override active';
+    else if (d.kind === 'device_bypass') detail = describeBypass(bypassByDevice.get(d.deviceId));
+    else if (d.kind === 'user_bypass') detail = describeBypass(d.ownerUserId ? bypassByUser.get(d.ownerUserId) : null);
+    else if (d.kind === 'group_bypass') detail = describeBypass(bypassByGroup.get(d.groupId));
+    else if (d.kind === 'redemption') {
+      const r = d.ownerUserId ? redemptionByUser.get(d.ownerUserId) : null;
+      detail = r
+        ? `${r.package_name} until ${new Date(r.ends_at).toLocaleTimeString()}`
+        : 'Active redemption (pass)';
+    } else if (d.kind === 'unconfigured') {
+      detail = 'No internal IP or MAC — no AdGuard client';
+    }
+    if (actualBlocked !== null && actualBlocked !== desiredBlocked) {
+      detail = `${detail} — AdGuard is currently ${
+        actualBlocked ? 'blocking' : 'unlocked'
+      } (out of sync; press Sync to AdGuard Now)`;
+    }
+    let state: 'blocked' | 'pass' | 'bypass' | 'force' | 'unconfigured';
+    if (d.kind === 'unconfigured') state = 'unconfigured';
+    else if (d.kind.startsWith('force')) state = 'force';
+    else if (d.kind.includes('bypass')) state = 'bypass';
+    else if (d.kind === 'redemption') state = 'pass';
+    else state = 'blocked';
+    return {
+      id: d.deviceId,
+      deviceId: d.deviceId,
+      name: d.deviceName,
+      clientName: d.clientName,
+      groupId: d.groupId,
+      groupName: d.groupName,
+      ownerUserId: d.ownerUserId,
+      ownerName: d.ownerUserId ? userById.get(d.ownerUserId)?.display_name ?? null : null,
+      blocked,
+      desiredBlocked,
+      actualBlocked,
+      state,
+      kind: d.kind,
+      detail,
+    };
+  });
+
+  const userGroups = new Map<
+    string,
+    {
+      id: string | null;
+      name: string;
+      forceBlackout: boolean;
+      devices: typeof deviceStatuses;
+      anyBlocked: boolean;
+      desiredAnyBlocked: boolean;
+    }
+  >();
+  for (const d of deviceStatuses) {
+    const key = d.ownerUserId ?? '__unassigned__';
+    let group = userGroups.get(key);
+    if (!group) {
+      const u = d.ownerUserId ? userById.get(d.ownerUserId) : undefined;
+      group = {
+        id: d.ownerUserId,
+        name: u?.display_name ?? 'Unassigned devices',
+        forceBlackout: u?.force_blackout ?? false,
+        devices: [],
+        anyBlocked: false,
+        desiredAnyBlocked: false,
+      };
+      userGroups.set(key, group);
+    }
+    group.devices.push(d);
+  }
+  const userGroupList = [...userGroups.values()].map((u) => ({
+    ...u,
+    anyBlocked: u.devices.some((d) => d.blocked),
+    desiredAnyBlocked: u.devices.some((d) => d.desiredBlocked),
+  }));
+  const anyBlocked = deviceStatuses.some((d) => d.blocked);
+  const desiredAnyBlocked = deviceStatuses.some((d) => d.desiredBlocked);
 
   res.json({
     adguardOk,
     opnsenseOk,
     activeRedemptions,
     activeBypasses,
+    deviceSync: getDeviceSyncStatus(),
     enforcement: {
       anyBlocked,
-      groupCount: groupStatus.length,
-      groups: groupStatus,
+      desiredAnyBlocked,
+      deviceCount: deviceStatuses.length,
+      userCount: userGroupList.length,
+      users: userGroupList,
+      devices: deviceStatuses,
       reason: desired?.reason ?? null,
       inSync,
       lastSyncOk: sync.ok,

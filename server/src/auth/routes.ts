@@ -35,6 +35,7 @@ import {
   SESSION_MAX_AGE_MS,
   type AuthUser,
 } from '../services/auth.js';
+import { recordLoginSighting } from '../services/deviceDiscovery.js';
 
 const router = express.Router();
 const PENDING_LOGIN_TTL_MS = 10 * 60 * 1000;
@@ -288,6 +289,14 @@ router.get('/auth/callback', async (req: express.Request, res: express.Response)
     (req.session as any).user = user;
     req.session.cookie.maxAge = SESSION_MAX_AGE_MS;
     await saveSession(req);
+
+    // Best-effort device capture: records the login IP and, for a first-time
+    // internal LAN IP, schedules OPNsense MAC lookup + device registration in
+    // the background. Never delays or blocks the login response.
+    await recordLoginSighting(
+      { id: user.id, displayName: user.displayName },
+      req.ip ?? req.socket?.remoteAddress ?? null
+    ).catch(() => undefined);
 
     const fallback = role === 'admin' ? '/admin' : '/';
     const destination = roleSafeReturnTo(safeReturnTo(returnTo, fallback), role);
