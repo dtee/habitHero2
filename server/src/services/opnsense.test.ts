@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { findMacForIp, parseArpEntries } from './opnsense.js';
+import { findMacForIp, parseArpEntries, parseDhcpLeases } from './opnsense.js';
 
 describe('OPNsense ARP parsing', () => {
   it('normalizes valid entries and skips malformed rows', () => {
@@ -42,5 +42,22 @@ describe('OPNsense ARP parsing', () => {
     assert.strictEqual(findMacForIp(entries, '10.0.0.6'), 'aa:bb:cc:dd:ee:04');
     assert.strictEqual(findMacForIp(entries, '10.0.0.99'), null);
     assert.strictEqual(findMacForIp(entries, 'not-an-ip'), null);
+  });
+});
+
+describe('OPNsense DHCP lease parsing', () => {
+  it('normalizes static and dynamic lease rows from searchLease', () => {
+    const leases = parseDhcpLeases({
+      rows: [
+        { address: '10.22.33.7', mac: 'BC-24-11-B5-BE-2F', hostname: 'deb1', type: 'static' },
+        { address: '10.22.33.50', mac: 'aa:bb:cc:dd:ee:01', hostname: '', type: 'dynamic' },
+        { address: 'bad', mac: 'aa:bb:cc:dd:ee:02', type: 'static' },
+        { address: '10.22.33.51', mac: '', type: 'static' },
+      ],
+    });
+    assert.deepStrictEqual(leases, [
+      { ip: '10.22.33.7', mac: 'bc:24:11:b5:be:2f', hostname: 'deb1', type: 'static' },
+      { ip: '10.22.33.50', mac: 'aa:bb:cc:dd:ee:01', hostname: null, type: 'dynamic' },
+    ]);
   });
 });

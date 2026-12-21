@@ -2,9 +2,9 @@
  * Seed script — idempotent. Seeds device group/devices, whitelist, work types,
  * access packages, and default settings from specs/credit-economy.md.
  *
- * Users are provisioned by Pocket ID OIDC login (no local passwords). An
- * existing legacy user matching KID_USERNAME gets the default Keybr link;
- * a fresh database simply has no users until the first OIDC sign-in.
+ * Users are provisioned by Pocket ID OIDC login (no local passwords). A fresh
+ * database simply has no users until the first OIDC sign-in; no built-in
+ * admin/kid accounts are seeded.
  */
 import './env.js';
 import { pool, query } from './pool.js';
@@ -13,8 +13,6 @@ import { generateClientName } from '../services/deviceIdentity.js';
 const ADGUARD_URL = process.env.ADGUARD_URL ?? 'https://adguard.toptee.win/';
 const OPNSENSE_URL = process.env.OPNSENSE_URL ?? 'https://opnsense.toptee.win/';
 const TZ = process.env.HH_TIMEZONE ?? 'America/Los_Angeles';
-const KEYBR_PROFILE_URL =
-  process.env.KEYBR_PROFILE_URL ?? 'https://www.keybr.com/profile/v28cjh9';
 const BROWSERLESS_URL = process.env.BROWSERLESS_URL ?? '';
 const ADGUARD_USER = process.env.ADGUARD_USERNAME ?? '';
 const ADGUARD_PASS = process.env.ADGUARD_PASSWORD ?? '';
@@ -23,26 +21,6 @@ const OPNSENSE_PASS = process.env.OPNSENSE_PASSWORD ?? '';
 
 async function seed() {
   await query(`BEGIN`);
-
-  // --- Per-user linked accounts -------------------------------------------
-  // External accounts belong to a user (many per provider are allowed). If a
-  // legacy seeded user exists, attach the default Keybr account once; admin
-  // edits at /admin/users are preserved across re-seeds.
-  const kid = await query<{ id: string }>(
-    `SELECT id FROM users WHERE username = $1`,
-    [process.env.KID_USERNAME ?? 'raiden']
-  );
-  if (kid.rows[0]) {
-    await query(
-      `INSERT INTO user_accounts (user_id, provider, label, identifier)
-       SELECT $1, 'keybr', 'Keybr profile', $2
-       WHERE NOT EXISTS (
-         SELECT 1 FROM user_accounts
-         WHERE user_id = $1 AND provider = 'keybr' AND lower(identifier) = lower($2)
-       )`,
-      [kid.rows[0].id, KEYBR_PROFILE_URL]
-    );
-  }
 
   // --- Device group + devices --------------------------------------------
   const group = await query<{ id: string }>(
@@ -69,21 +47,15 @@ async function seed() {
       [d.name]
     );
     if (existing.rows[0]) {
-      if (kid.rows[0]) {
-        await query(
-          `UPDATE devices SET user_id = COALESCE(user_id, $2) WHERE id = $1`,
-          [existing.rows[0].id, kid.rows[0].id]
-        );
-      }
       continue;
     }
     const clientName = generateClientName(d.name, takenClientNames);
     takenClientNames.add(clientName);
     await query(
       `INSERT INTO devices
-         (group_id, user_id, name, mac_address, ip_address, adguard_client_name)
-       VALUES ($1, $2, $3, $4, $5::inet, $6)`,
-      [groupId, kid.rows[0]?.id ?? null, d.name, d.mac, d.ip, clientName]
+         (group_id, name, mac_address, ip_address, adguard_client_name)
+       VALUES ($1, $2, $3, $4::inet, $5)`,
+      [groupId, d.name, d.mac, d.ip, clientName]
     );
   }
 

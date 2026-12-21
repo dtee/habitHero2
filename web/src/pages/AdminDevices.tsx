@@ -7,6 +7,7 @@ import {
   updateDevice,
   deleteDevice,
   syncDevices,
+  syncMacsFromOpnsense,
   forceBlackout,
   createBypass,
 } from '../api';
@@ -303,6 +304,31 @@ export default function AdminDevices() {
     }
   };
 
+  const handleSyncMac = async () => {
+    setBusy(true);
+    setMessage('');
+    try {
+      const res = await syncMacsFromOpnsense();
+      const conflictCount = res.conflicts?.length ?? 0;
+      setMessage(
+        `Synced identities from OPNsense: ${res.updated} updated, ${res.unchanged} unchanged` +
+          (conflictCount ? `, ${conflictCount} conflict(s): ${res.conflicts
+            .map((c: any) => `${c.name} ${c.type} ${c.value}`)
+            .join('; ')}` : '') +
+          (res.arpAvailable ? '' : ' (ARP unavailable)') +
+          (res.leasesAvailable ? '' : ' (leases unavailable)') +
+          (res.sync && !res.sync.ok ? `; AdGuard sync warning: ${res.sync.error}` : '')
+      );
+      await load();
+      const checkRes = await getDeviceCheck().catch(() => null);
+      if (checkRes) setCheck(checkRes);
+    } catch (err: any) {
+      setMessage(`Error: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const userDevices = (userId: string) => devices.filter((d) => d.user_id === userId);
   const unblockTargets: UnblockTarget[] = [
     ...users.map((u) => ({ type: 'user' as const, id: u.id, label: `All devices of ${u.display_name}` })),
@@ -320,6 +346,7 @@ export default function AdminDevices() {
           </p>
         </div>
         <div className="flex gap-2">
+          <button onClick={handleSyncMac} disabled={busy} className="btn btn-secondary text-sm">Sync MAC from OPNsense</button>
           <button onClick={handleCheck} disabled={busy} className="btn btn-secondary text-sm">Check devices</button>
           <button onClick={handleSync} disabled={busy} className="btn btn-primary text-sm">Sync devices to AdGuard</button>
         </div>
@@ -661,9 +688,8 @@ export default function AdminDevices() {
                 type="text"
                 value={bypassReason}
                 onChange={(e) => setBypassReason(e.target.value)}
-                placeholder="Reason (required, e.g. online class)"
+                placeholder="Reason (optional, e.g. online class)"
                 className="w-full border rounded-lg px-3 py-2 text-sm"
-                required
                 autoFocus
               />
               {bypassError && <p role="alert" className="text-sm text-red-600 font-medium">{bypassError}</p>}
@@ -671,7 +697,7 @@ export default function AdminDevices() {
                 An individually force-blocked device stays blocked until its own block is cleared.
               </p>
               <div className="flex gap-2">
-                <button onClick={handleUnblock} disabled={!bypassReason} className="btn btn-primary flex-1 text-sm">Activate</button>
+                <button onClick={handleUnblock} className="btn btn-primary flex-1 text-sm">Activate</button>
                 <button
                   onClick={() => { setBypassError(''); setUnblockTarget(null); }}
                   className="btn btn-secondary flex-1 text-sm"

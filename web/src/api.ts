@@ -175,6 +175,10 @@ export async function syncDevices() {
   return api('/api/admin/devices/sync', { method: 'POST' });
 }
 
+export async function syncMacsFromOpnsense() {
+  return api('/api/admin/devices/sync-mac', { method: 'POST' });
+}
+
 export async function getAutomationRuns() {
   return api('/api/admin/automation');
 }

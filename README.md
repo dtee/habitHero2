@@ -54,8 +54,6 @@ node server/dist/index.js
 | `OIDC_SCOPES` | Requested scopes (default `openid profile email groups`) |
 | `OIDC_ADMIN_GROUP` | Pocket ID group that maps to role `admin` (default `admin`) |
 | `OIDC_USER_GROUP` | Pocket ID group that maps to role `user` (default `user`) |
-| `KID_USERNAME` | Optional legacy username used by seed to attach the default Keybr link |
-| `KEYBR_PROFILE_URL` | Seed script: initial Keybr profile link for the legacy kid account |
 
 The server reads these variables from the process environment, and also loads a
 `.env` file in the repository root when present (real environment variables win).
@@ -152,3 +150,7 @@ See `specs/device-management.md` for the full contract. Summary:
   clients, live rules, and OPNsense ARP) and **Sync devices to AdGuard**
   (reconciles managed clients, pushes/verifies rules, removes stale `hh-`
   clients, and fills missing MACs).
+- `/admin/devices` also has **Sync MAC from OPNsense**, which reads OPNsense ARP
+  and ISC DHCPv4 leases/static mappings and updates existing devices: a device
+  MAC is mapped to its OPNsense IP (static lease preferred), or a device IP is
+  mapped to its OPNsense MAC, with conflicts reported instead of overwritten.

@@ -176,6 +176,24 @@ Adoption / takeover:
 - Check is read-only: a legacy client that will be adopted appears as client
   `drift` (not as a blocking conflict) until Sync runs.
 
+### Sync MAC from OPNsense
+
+The **Sync MAC from OPNsense** action (`POST /api/admin/devices/sync-mac`)
+pulls OPNsense identity mappings into existing Habit Hero devices:
+
+- Sources: OPNsense ARP (non-expired LAN IPv4 entries) and the ISC DHCPv4
+  leases/static-mapping list (`GET /api/dhcpv4/leases/searchLease`). Static
+  leases take priority over dynamic leases/ARP; only RFC1918 IPv4 addresses are
+  used.
+- If a device has a MAC and OPNsense maps that MAC to an IP, update the device's
+  IP to the mapped address.
+- Otherwise, if a device has an IP and OPNsense maps that IP to a MAC, update
+  the device's MAC.
+- Never overwrite another Habit Hero device's IP/MAC; report an `ip-in-use` or
+  `mac-in-use` conflict instead.
+- After changes, sync affected AdGuard clients/rules and record a
+  `DEVICE_IDENTITY_SYNC` audit entry.
+
 Rules for eligible devices:
 
 - A device is **eligible** when it is active, belongs to a group, and has at
@@ -258,10 +276,14 @@ All routes remain admin-only except `/api/me`.
   OPNsense without overwriting conflicts; add/update clients; push and verify
   rules; delete stale `hh-` clients. Serialized in-process. Returns `502` if
   AdGuard is unreachable or a client mutation fails.
+- `POST /api/admin/devices/sync-mac` — pull OPNsense ARP/DHCP lease mappings into
+  devices (MAC→IP preferred, IP→MAC fallback) and sync changed clients/rules.
+  Returns `502` only when both OPNsense ARP and leases are unreachable.
 - `POST /api/admin/force-blackout` — accepts `groupId`, `userId`, or `deviceId`,
   or no target for the existing all-groups behavior; body `{ enabled }`.
 - `POST /api/admin/bypass` — accepts exactly one of `groupId`, `userId`, or
-  `deviceId`, plus `minutes`/`forever` and required `reason`. Clears the matching
+  `deviceId`, plus `minutes`/`forever` and an optional `reason` (blank defaults to
+  `Manual unblock`). Clears the matching
   force-block and creates the bypass.
 - `POST /api/admin/sync` — existing "Sync to AdGuard Now" now forces device client
   sync and rules sync; keeps existing response fields and adds device sync info.
@@ -294,13 +316,15 @@ All routes remain admin-only except `/api/me`.
 - `/admin/devices`:
   - AdGuard/OPNsense connectivity, last sync, **Check devices**, **Sync devices to
     AdGuard**.
+  - **Sync MAC from OPNsense** pulls OPNsense ARP/static-lease mappings into
+    existing devices and reports updated/unchanged/conflicting devices.
   - Per-user groups showing external IP(s), last seen, **Block all** and
     **Unblock all**.
   - Per-device rows: owner, group, MAC, internal IP, `hh-` client name, active
     state, last seen, effective state/reason, AdGuard client/rule check results,
     OPNsense check, plus **Block**, **Unblock**, edit, and remove.
   - Add-device form to configure a user's device and internal IP.
-  - Unblock actions use the existing duration/forever + required reason modal.
+  - Unblock actions use the existing duration/forever + optional reason modal.
 - `/admin`:
   - Enforcement card shows per-user and per-device states/reasons using live
     AdGuard state when reachable, with drift messaging.

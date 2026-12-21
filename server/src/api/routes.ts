@@ -30,6 +30,7 @@ import {
   refreshMissingDeviceMacs,
 } from '../services/devices.js';
 import { checkDevices } from '../services/deviceCheck.js';
+import { syncMacsFromOpnsense } from '../services/opnsenseIdentitySync.js';
 
 const router = express.Router();
 
@@ -447,9 +448,11 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
   if (targets.length !== 1) {
     return res.status(400).json({ error: 'exactly one of groupId, userId, or deviceId is required' });
   }
-  if (!reason || (!forever && (!Number.isFinite(minutes) || (minutes as number) <= 0))) {
-    return res.status(400).json({ error: 'positive minutes (or forever) and reason required' });
+  if (!forever && (!Number.isFinite(minutes) || (minutes as number) <= 0)) {
+    return res.status(400).json({ error: 'positive minutes (or forever) required' });
   }
+  const reasonText =
+    typeof reason === 'string' && reason.trim() ? reason.trim() : 'Manual unblock';
   let targetType: 'group' | 'user' | 'device';
   let targetId: string;
   let groupName: string | null = null;
@@ -493,21 +496,21 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
     bypass = await query<{ id: string }>(
       `INSERT INTO manual_bypass (group_id, requested_by, reason, starts_at, ends_at, status)
        VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
-      [targetId, admin.id, reason, endsAt]
+      [targetId, admin.id, reasonText, endsAt]
     );
   } else if (targetType === 'user') {
     await query(`UPDATE users SET force_blackout = false WHERE id = $1`, [targetId]);
     bypass = await query<{ id: string }>(
       `INSERT INTO manual_bypass (user_id, requested_by, reason, starts_at, ends_at, status)
        VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
-      [targetId, admin.id, reason, endsAt]
+      [targetId, admin.id, reasonText, endsAt]
     );
   } else {
     await query(`UPDATE devices SET force_blackout = false, updated_at = now() WHERE id = $1`, [targetId]);
     bypass = await query<{ id: string }>(
       `INSERT INTO manual_bypass (device_id, requested_by, reason, starts_at, ends_at, status)
        VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
-      [targetId, admin.id, reason, endsAt]
+      [targetId, admin.id, reasonText, endsAt]
     );
   }
   await query(
@@ -515,7 +518,7 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
     [
       admin.id,
       bypass.rows[0].id,
-      JSON.stringify({ minutes, forever, reason, targetType, targetId, groupName, userName, deviceName }),
+      JSON.stringify({ minutes, forever, reason: reasonText, targetType, targetId, groupName, userName, deviceName }),
     ]
   );
   await syncEnforcement();
@@ -524,6 +527,7 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
     bypassId: bypass.rows[0].id,
     endsAt,
     forever,
+    reason: reasonText,
     targetType,
     groupId: targetType === 'group' ? targetId : undefined,
     userId: targetType === 'user' ? targetId : undefined,
@@ -773,6 +777,17 @@ router.post('/api/admin/devices/sync', wrap(requireAdmin, async (req, res) => {
   }
   const check = await checkDevices();
   res.json({ ok: true, sync, macBackfill, check });
+}));
+
+// Pull OPNsense ARP/static-lease identity mappings into Habit Hero devices
+// (MAC from IP, IP from MAC), then sync changed clients/rules to AdGuard.
+router.post('/api/admin/devices/sync-mac', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const result = await syncMacsFromOpnsense(admin.id);
+  if (!result.ok) {
+    return res.status(502).json({ ok: false, error: result.error ?? 'OPNsense sync failed' });
+  }
+  res.json(result);
 }));
 
 // ---------- Admin: users & linked accounts ----------

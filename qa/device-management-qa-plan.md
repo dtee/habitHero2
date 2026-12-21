@@ -21,6 +21,8 @@
 | QA-09 | Login from `10.22.33.7` via Pocket ID login code registers the device under the test user, records the sighting/MAC, creates the AdGuard client, and applies rules. | PASS — after `testone` was added to Pocket ID group `user`, login succeeded, created Habit Hero user `testone` (`One Tester`), recorded internal sighting `10.22.33.7`, created device `One Tester device` (`hh-one-tester-device`), and repeated login incremented `seen_count` to 2 without duplicating the device. After legacy-client adoption, `hh-one-tester-device` exists in AdGuard with MAC `bc:24:11:b5:be:2f` + IP `10.22.33.7` (MAC backfilled from legacy `deb1`) and rules are in sync |
 | QA-10 | External IP login is recorded per user and never queried in OPNsense/AdGuard. | NOT RUN live; unit classification tests pass |
 | QA-11 | Admin Devices and Overview UI (Check/Sync, device/user block controls, external IP display). | NOT RUN live; page builds pass |
+| QA-12 | **Sync MAC from OPNsense** pulls ARP + DHCP lease/static mappings into devices (MAC→IP preferred, IP→MAC fallback), reports conflicts, and re-syncs AdGuard. | PASS — live endpoint returned `updated: 1, unchanged: 4`; `Raiden Lenovo Go` MAC updated from `44:67:52:03:df:8b` to OPNsense static-lease MAC `a8:3b:76:0d:ff:d7` and its AdGuard client was updated; `Raiden iPad` uses static lease IP `10.22.33.141` over ARP `.254`; no conflicts |
+| QA-13 | **Sync IP to OPNsense** updates OPNsense static lease table with each device's preferred IP. | BLOCKED — live OPNsense 25.1 runs ISC DHCPv4; its REST API exposes only `searchLease`, `delLease`, and service control. Static mappings are legacy config with no add/update API. Kea DHCPv4 (which has reservation APIs) is disabled and has no reservations |
 
 ## Findings
 
@@ -45,6 +47,12 @@
 - **Observed:** After the rule rewrite, AdGuard user rules contain only `$client=hh-...` rules. Manual clients `deb1`, `rtee-hp`, `rtee-tablet` have no matching rules unless they are imported/adopted by Habit Hero.
 - **Resolution:** Clients that correspond to Habit Hero devices are adopted and receive `$client=` rules. Unregistered legacy clients (`rtee-tablet`, `wtr-max`) remain outside HH enforcement until registered in Habit Hero.
 
+### F-06 — OPNsense ISC DHCPv4 has no API for static lease updates (open blocker for Sync IP)
+
+- **Observed:** OPNsense 25.1 runs `ISC DHCPv4` (`/api/dhcpv4/service/status` = running). Its API documentation/source (`os-isc-dhcp` `LeasesController`) exposes only `searchLease`, `delLease`, and service actions. Static mappings are edited in legacy config UI, not an API. Kea DHCPv4 is installed but disabled with zero reservations/subnets.
+- **Impact:** A **Sync IP to OPNsense** button cannot add/update static leases on the current OPNsense setup through a supported API.
+- **Options:** (a) migrate/enable Kea DHCPv4 in OPNsense and implement Sync IP against Kea reservation endpoints; (b) provide another supported config mechanism (e.g., OPNsense SSH/config access) — not recommended; (c) keep Syncing IP manual for now.
+
 ## Test account login result
 
 - The one-time code redirected to Pocket ID and signed in as user `testone`.
@@ -64,3 +72,4 @@
 
 1. Register remaining legacy devices (`rtee-tablet`, `wtr-max`) in Habit Hero if they should be managed; they remain untouched until then.
 2. Run the admin Devices/Overview UI checks (QA-11) and finalize this plan.
+3. Decide how to implement QA-13 (Sync IP to OPNsense) given the ISC DHCPv4 API limitation.

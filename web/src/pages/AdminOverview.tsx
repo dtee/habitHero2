@@ -442,9 +442,8 @@ export default function AdminOverview() {
                 type="text"
                 value={bypassReason}
                 onChange={e => setBypassReason(e.target.value)}
-                placeholder="Reason (required, e.g. online class)"
+                placeholder="Reason (optional, e.g. online class)"
                 className="w-full border rounded-lg px-3 py-2"
-                required
                 autoFocus
               />
               {bypassError && <p role="alert" className="text-sm text-red-600 font-medium">{bypassError}</p>}
@@ -452,7 +451,7 @@ export default function AdminOverview() {
                 Individually force-blocked devices stay blocked until their own block is cleared.
               </p>
               <div className="flex gap-2">
-                <button onClick={handleBypass} disabled={!bypassReason || !bypassTarget} className="btn btn-primary flex-1">Activate</button>
+                <button onClick={handleBypass} disabled={!bypassTarget} className="btn btn-primary flex-1">Activate</button>
                 <button onClick={() => { setBypassError(''); setBypassModal(false); }} className="btn btn-secondary flex-1">Cancel</button>
               </div>
             </div>
