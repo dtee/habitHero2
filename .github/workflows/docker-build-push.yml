@@ -17,6 +17,12 @@ on:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    # GITHUB_TOKEN needs packages:write to push to GHCR. Without this
+    # block the default token may be read-only and `docker push` fails
+    # with "unauthorized".
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       # Step 1: Checkout the repository
