@@ -179,6 +179,10 @@ export async function syncMacsFromOpnsense() {
   return api('/api/admin/devices/sync-mac', { method: 'POST' });
 }
 
+export async function syncStateFromAdguard() {
+  return api('/api/admin/devices/sync-state', { method: 'POST' });
+}
+
 export async function getAutomationRuns() {
   return api('/api/admin/automation');
 }

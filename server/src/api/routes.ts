@@ -31,6 +31,7 @@ import {
 } from '../services/devices.js';
 import { checkDevices } from '../services/deviceCheck.js';
 import { syncMacsFromOpnsense } from '../services/opnsenseIdentitySync.js';
+import { syncDeviceStatesFromAdGuard } from '../services/deviceStateSync.js';
 
 const router = express.Router();
 
@@ -681,6 +682,7 @@ router.get('/api/admin/devices', wrap(requireAdmin, async (_req, res) => {
     `SELECT d.id, d.group_id, dg.name AS group_name, d.user_id, d.name,
             u.display_name AS owner_name, u.username AS owner_username,
             d.mac_address, host(d.ip_address) AS ip_address, d.adguard_client_name,
+            d.adguard_state, d.adguard_state_synced_at,
             d.force_blackout, d.is_active, d.last_seen_at, d.created_at, d.updated_at
      FROM devices d
      JOIN device_groups dg ON dg.id = d.group_id
@@ -786,6 +788,17 @@ router.post('/api/admin/devices/sync-mac', wrap(requireAdmin, async (req, res) =
   const result = await syncMacsFromOpnsense(admin.id);
   if (!result.ok) {
     return res.status(502).json({ ok: false, error: result.error ?? 'OPNsense sync failed' });
+  }
+  res.json(result);
+}));
+
+// Read live AdGuard filtering rules and persist each device's
+// Unlocked/Blocked state from its $client catch-all block rule.
+router.post('/api/admin/devices/sync-state', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const result = await syncDeviceStatesFromAdGuard(admin.id);
+  if (!result.ok) {
+    return res.status(502).json({ ok: false, error: result.error ?? 'AdGuard rules unavailable' });
   }
   res.json(result);
 }));

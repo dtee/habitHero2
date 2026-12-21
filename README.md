@@ -154,3 +154,6 @@ See `specs/device-management.md` for the full contract. Summary:
   and ISC DHCPv4 leases/static mappings and updates existing devices: a device
   MAC is mapped to its OPNsense IP (static lease preferred), or a device IP is
   mapped to its OPNsense MAC, with conflicts reported instead of overwritten.
+- **Sync State from AdGuard** reads AdGuard's live user rules and updates each
+  device's stored `adguard_state` (Blocked when its `||*$client=<client-name>`
+  catch-all rule is present, otherwise Unlocked) plus its sync timestamp.

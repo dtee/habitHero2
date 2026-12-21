@@ -23,6 +23,7 @@
 | QA-11 | Admin Devices and Overview UI (Check/Sync, device/user block controls, external IP display). | NOT RUN live; page builds pass |
 | QA-12 | **Sync MAC from OPNsense** pulls ARP + DHCP lease/static mappings into devices (MAC→IP preferred, IP→MAC fallback), reports conflicts, and re-syncs AdGuard. | PASS — live endpoint returned `updated: 1, unchanged: 4`; `Raiden Lenovo Go` MAC updated from `44:67:52:03:df:8b` to OPNsense static-lease MAC `a8:3b:76:0d:ff:d7` and its AdGuard client was updated; `Raiden iPad` uses static lease IP `10.22.33.141` over ARP `.254`; no conflicts |
 | QA-13 | **Sync IP to OPNsense** updates OPNsense static lease table with each device's preferred IP. | BLOCKED — live OPNsense 25.1 runs ISC DHCPv4; its REST API exposes only `searchLease`, `delLease`, and service control. Static mappings are legacy config with no add/update API. Kea DHCPv4 (which has reservation APIs) is disabled and has no reservations |
+| QA-14 | **Sync State from AdGuard** reads AdGuard Filter rules and updates each device's stored Blocked/Unlocked state and sync time. | PASS — migration `005-device-adguard-state.sql` applied; live endpoint returned `updated: 5, blocked: 3, unlocked: 2`; stored states match AdGuard rules (`HP-Omni14`, `One Tester device`, `Raiden Lenovo Go` blocked; `Raiden Chromebook`, `Raiden iPad` unlocked) |
 
 ## Findings
 

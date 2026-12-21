@@ -259,6 +259,7 @@ Built for fast approvals and safe network control.
 ⚬ OPNsense (10.22.33.1):
   ⚬ Queries `GET /api/diagnostics/interface/getArp` (basic auth; API key needs Diagnostics: ARP Table) to resolve a device MAC for a first-time internal LAN login and to backfill missing MACs on sync. Expired ARP entries are ignored; a conflicting MAC is reported, never overwritten.
   ⚬ **Sync MAC from OPNsense** (`POST /api/admin/devices/sync-mac`) reads ARP and ISC DHCPv4 leases (`GET /api/dhcpv4/leases/searchLease`), prefers static leases, and updates existing devices: MAC→IP when a device has a MAC, otherwise IP→MAC. Conflicts with another HH device are reported, not overwritten.
+  ⚬ **Sync State from AdGuard** (`POST /api/admin/devices/sync-state`) reads live AdGuard user rules and stores each device's Unlocked/Blocked state from its `||*$client=<client-name>` catch-all block rule, with a sync timestamp.
   ⚬ Maintains DNS NAT redirect (port 53 -> AdGuard), blocks DoT (853) and QUIC (UDP 443) for managed groups, and exposes firewall alias toggles for hard L3/L4 cutoffs or admin bypasses.
 ⚬ Status Check (read-only, used by /admin):
   ⚬ GET /api/admin/network-status returns: per-user and per-device enforcement state (actual blocked/unlocked from live AdGuard `$client` rules when reachable, plus desired state and reason), the overall actual blocked flag, whether the rules AdGuard actually holds match what Habit Hero last wanted (in sync / drifted), the last push timestamp and any push error, and AdGuard/OPNsense reachability.

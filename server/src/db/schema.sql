@@ -55,6 +55,8 @@ CREATE TABLE devices (
     mac_address       TEXT UNIQUE,                     -- authoritative identity when set
     ip_address        INET,
     adguard_client_name TEXT NOT NULL UNIQUE,          -- `hh-<device-name>`, managed in AdGuard
+    adguard_state     TEXT CHECK (adguard_state IN ('blocked','unlocked')),
+    adguard_state_synced_at TIMESTAMPTZ,               -- last Sync State from AdGuard
     force_blackout    BOOLEAN NOT NULL DEFAULT false,  -- per-device block override
     is_active         BOOLEAN NOT NULL DEFAULT true,
     last_seen_at      TIMESTAMPTZ,

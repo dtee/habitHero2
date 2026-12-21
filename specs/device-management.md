@@ -62,6 +62,9 @@ Add:
   `hh-<slug>` from the device name (ASCII lowercase, digits, hyphens). A numeric
   suffix is appended when the base name is already taken.
 - `force_blackout BOOLEAN NOT NULL DEFAULT false` — per-device block override.
+- `adguard_state TEXT CHECK (adguard_state IN ('blocked','unlocked'))` — last
+  state read from AdGuard's live Filter rules by **Sync State from AdGuard**.
+- `adguard_state_synced_at TIMESTAMPTZ` — when that state was last synced.
 - `last_seen_at TIMESTAMPTZ` — last successful login sighting.
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`.
 
@@ -194,6 +197,23 @@ pulls OPNsense identity mappings into existing Habit Hero devices:
 - After changes, sync affected AdGuard clients/rules and record a
   `DEVICE_IDENTITY_SYNC` audit entry.
 
+### Sync State from AdGuard
+
+The **Sync State from AdGuard** action (`POST /api/admin/devices/sync-state`)
+reads AdGuard's live user rules (`GET /control/filtering/status` → `user_rules`)
+and persists each device's state:
+
+- A device is `blocked` when its `||*$client=<adguard_client_name>` catch-all
+  block rule is present in AdGuard's user rules.
+- Otherwise the device is `unlocked`.
+- The action updates `devices.adguard_state` and
+  `devices.adguard_state_synced_at` for every device, reports updated/unchanged
+  counts and blocked/unlocked totals, and writes a `DEVICE_STATE_SYNC` audit
+  entry.
+- It does not change AdGuard rules or Habit Hero enforcement policy; it records
+  what AdGuard currently reports. If AdGuard is unreachable it returns `502`
+  and leaves stored states unchanged.
+
 Rules for eligible devices:
 
 - A device is **eligible** when it is active, belongs to a group, and has at
@@ -279,6 +299,9 @@ All routes remain admin-only except `/api/me`.
 - `POST /api/admin/devices/sync-mac` — pull OPNsense ARP/DHCP lease mappings into
   devices (MAC→IP preferred, IP→MAC fallback) and sync changed clients/rules.
   Returns `502` only when both OPNsense ARP and leases are unreachable.
+- `POST /api/admin/devices/sync-state` — read live AdGuard user rules and update
+  each device's stored `adguard_state` (`blocked`/`unlocked`) and sync timestamp.
+  Returns `502` if AdGuard rules cannot be read.
 - `POST /api/admin/force-blackout` — accepts `groupId`, `userId`, or `deviceId`,
   or no target for the existing all-groups behavior; body `{ enabled }`.
 - `POST /api/admin/bypass` — accepts exactly one of `groupId`, `userId`, or
@@ -318,6 +341,9 @@ All routes remain admin-only except `/api/me`.
     AdGuard**.
   - **Sync MAC from OPNsense** pulls OPNsense ARP/static-lease mappings into
     existing devices and reports updated/unchanged/conflicting devices.
+  - **Sync State from AdGuard** reads AdGuard's Filter rules and updates each
+    device's stored **Blocked / Unlocked** state; the device row shows the
+    synced state badge and sync time.
   - Per-user groups showing external IP(s), last seen, **Block all** and
     **Unblock all**.
   - Per-device rows: owner, group, MAC, internal IP, `hh-` client name, active

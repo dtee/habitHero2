@@ -8,6 +8,7 @@ import {
   deleteDevice,
   syncDevices,
   syncMacsFromOpnsense,
+  syncStateFromAdguard,
   forceBlackout,
   createBypass,
 } from '../api';
@@ -23,6 +24,8 @@ interface Device {
   mac_address: string | null;
   ip_address: string | null;
   adguard_client_name: string;
+  adguard_state: 'blocked' | 'unlocked' | null;
+  adguard_state_synced_at: string | null;
   force_blackout: boolean;
   is_active: boolean;
   last_seen_at: string | null;
@@ -329,6 +332,23 @@ export default function AdminDevices() {
     }
   };
 
+  const handleSyncState = async () => {
+    setBusy(true);
+    setMessage('');
+    try {
+      const res = await syncStateFromAdguard();
+      setMessage(
+        `Synced state from AdGuard: ${res.updated} updated, ${res.unchanged} unchanged` +
+          ` (${res.blocked} blocked, ${res.unlocked} unlocked).`
+      );
+      await load();
+    } catch (err: any) {
+      setMessage(`Error: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const userDevices = (userId: string) => devices.filter((d) => d.user_id === userId);
   const unblockTargets: UnblockTarget[] = [
     ...users.map((u) => ({ type: 'user' as const, id: u.id, label: `All devices of ${u.display_name}` })),
@@ -347,6 +367,7 @@ export default function AdminDevices() {
         </div>
         <div className="flex gap-2">
           <button onClick={handleSyncMac} disabled={busy} className="btn btn-secondary text-sm">Sync MAC from OPNsense</button>
+          <button onClick={handleSyncState} disabled={busy} className="btn btn-secondary text-sm">Sync State from AdGuard</button>
           <button onClick={handleCheck} disabled={busy} className="btn btn-secondary text-sm">Check devices</button>
           <button onClick={handleSync} disabled={busy} className="btn btn-primary text-sm">Sync devices to AdGuard</button>
         </div>
@@ -522,6 +543,15 @@ export default function AdminDevices() {
                           {d.force_blackout && (
                             <span className="ml-2 text-xs bg-red-100 text-red-800 px-2 py-0.5 rounded">Force-blocked</span>
                           )}
+                          {d.adguard_state && (
+                            <span className={`ml-2 text-xs px-2 py-0.5 rounded ${
+                              d.adguard_state === 'blocked'
+                                ? 'bg-red-100 text-red-800'
+                                : 'bg-green-100 text-green-800'
+                            }`}>
+                              AdGuard: {d.adguard_state === 'blocked' ? 'Blocked' : 'Unlocked'}
+                            </span>
+                          )}
                         </p>
                         <p className="text-xs text-gray-500">
                           Owner: {d.owner_name ?? d.owner_username ?? 'Unassigned'} · Group: {d.group_name}
@@ -530,6 +560,7 @@ export default function AdminDevices() {
                         </p>
                         <p className="text-xs text-gray-500">
                           AdGuard client: <code>{d.adguard_client_name}</code>
+                          {d.adguard_state_synced_at && ` · state synced ${new Date(d.adguard_state_synced_at).toLocaleString()}`}
                           {d.last_seen_at && ` · last login seen ${new Date(d.last_seen_at).toLocaleString()}`}
                         </p>
                         {enf && (
