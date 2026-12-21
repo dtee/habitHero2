@@ -247,11 +247,11 @@ Built for fast approvals and safe network control.
 5. Key Integration Contract (AdGuard Home & OPNsense)
 
 ⚬ AdGuard Home Sync (10.22.33.2):
-  ⚬ Habit Hero manages one persistent AdGuard client per active, configured device, named `hh-<device-name>` (sanitized, unique) with `ids` = device MAC + internal LAN IP and `use_global_settings = true`. Multiple clients may share an IP; rules target the client by name.
+  ⚬ Habit Hero manages one persistent AdGuard client per active, configured device, named `hh-<device-name>` (sanitized, unique) with `ids` = device MAC + internal LAN IP and `use_global_settings = true`. AdGuard v1.0.2 rejects duplicate client IP/MAC, so overlapping legacy clients are adopted in place; rules target the client by name.
   ⚬ Per-device rules use `$client=<client_name>`: allow rules `@@||domain^$client=<name>` for the device group's enabled whitelist domains, and a catch-all block rule `||*$client=<name>` when the device is effectively blocked. Legacy group `$ctag` block/allow rules are no longer generated.
   ⚬ Effective block: force-block at device, owner user, or group level wins; otherwise a device is unlocked by an active redemption for its owner or an active bypass targeting the device, owner user, or group. Redemptions unlock all of the user's active devices (except force-blocked ones).
   ⚬ Per-device and per-user force-blocks and bypasses: `devices.force_blackout`, `users.force_blackout`, and `manual_bypass` scoped to `device_id`, `user_id`, or legacy `group_id`.
-  ⚬ Sync ordering: add/update desired `hh-` clients, push and verify rules, then delete stale `hh-` clients. Manual/unmanaged AdGuard clients are untouched.
+  ⚬ Sync ordering: update/add desired `hh-` clients (adopting an overlapping legacy/manual client by renaming it in place, since AdGuard rejects duplicate IP/MAC), push and verify rules, then delete stale managed `hh-` clients. Unrelated manual AdGuard clients are untouched. Adopting a legacy client with a MAC backfills a missing device MAC.
 ⚬ Scheduler Loop: A background worker ticks every 30–60 seconds:
   ⚬ Activates SCHEDULED redemptions whose starts_at <= now().
   ⚬ Expires ACTIVE redemptions whose ends_at <= now() and re-applies the AdGuard block rule.

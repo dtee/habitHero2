@@ -136,11 +136,14 @@ See `specs/device-management.md` for the full contract. Summary:
 - The OPNsense API key needs the **Diagnostics: ARP Table** privilege for
   `GET /api/diagnostics/interface/getArp`.
 - Habit Hero creates/updates one AdGuard persistent client per active,
-  configured device using the device MAC and internal IP (multiple clients may
-  share an IP) and generates per-device rules:
+  configured device using the device MAC and internal IP (AdGuard rejects
+  duplicate client IP/MAC) and generates per-device rules:
   `@@||domain^$client=<name>` for group whitelist domains and
   `||*$client=<name>` when the device is blocked. Old group `$ctag` rules are
-  replaced on sync. Manual (non-`hh-`) AdGuard clients are never modified.
+  replaced on sync. Manual (non-`hh-`) AdGuard clients are never modified
+  unless they share an IP/MAC with a registered device; then sync adopts them
+  in place by renaming them to `hh-<device>` (AdGuard v1.0.2 rejects duplicate
+  client IP/MAC) and can backfill a missing device MAC from the legacy client.
 - Admins can configure a device IP manually, block/unblock one device, block all
   devices of a user, or unblock all devices of a user. Force-block at device,
   user, or group level wins over passes and bypasses; an active redemption

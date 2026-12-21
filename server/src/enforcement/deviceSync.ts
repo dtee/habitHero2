@@ -7,11 +7,13 @@
  *   2. push and verify rules;
  *   3. delete stale managed clients (only after rules succeeded).
  *
- * Only clients whose names start with `hh-` are managed. Manual clients and
- * AdGuard auto-clients are never touched.
+ * Clients whose names start with `hh-` are managed. A legacy manual client
+ * that shares an IP/MAC with a registered Habit Hero device is adopted in
+ * place (renamed to `hh-...`) because AdGuard rejects duplicate client IP/MAC.
+ * Unrelated manual clients and AdGuard auto-clients are never touched.
  */
 import crypto from 'crypto';
-import { many, query } from '../db/pool.js';
+import { many, one, query } from '../db/pool.js';
 import { AdGuardClient, type AdGuardClientRecord } from '../services/adguard.js';
 import {
   classifyIp,
@@ -59,6 +61,7 @@ export interface DeviceSyncResult {
   added: number;
   updated: number;
   deleted: number;
+  macsBackfilled?: number;
   rules?: SyncResult;
 }
 
@@ -99,6 +102,7 @@ export function buildDesiredClients(devices: DeviceClientRow[]): DesiredClient[]
         name: d.adguard_client_name,
         ids,
         use_global_settings: true,
+        tags: [],
       },
     });
   }
@@ -136,40 +140,62 @@ export function computeClientChanges(
   live: AdGuardClientRecord[]
 ): ClientChanges {
   const managedLive = live.filter((c) => isManagedClientName(c.name));
-  const liveByName = new Map(managedLive.map((c) => [c.name, c]));
   const desiredNames = new Set(desired.map((d) => d.client.name));
-  const orphanManaged = managedLive.filter((c) => !desiredNames.has(c.name));
-  const matchedOrphans = new Set<string>();
+  const allLiveByName = new Map(live.map((c) => [c.name, c]));
+  const usedLiveNames = new Set<string>();
 
   const adds: DesiredClient[] = [];
   const updates: ClientUpdate[] = [];
+  // Pass 1: same-name managed clients.
   for (const d of desired) {
-    const existing = liveByName.get(d.client.name);
+    const existing = allLiveByName.get(d.client.name);
     if (existing) {
+      usedLiveNames.add(existing.name);
       const needsUpdate =
         !sameIds(existing.ids, d.client.ids) ||
-        existing.use_global_settings !== true;
+        existing.use_global_settings !== true ||
+        (Array.isArray(existing.tags) && existing.tags.length > 0);
       if (needsUpdate) updates.push({ fromName: existing.name, desired: d });
-      continue;
     }
-    // A renamed device (or one whose IP changed) can reuse an existing managed
-    // client with overlapping IDs via an in-place update; AdGuard v1.0.2
-    // rejects creating a second client with the same IP/MAC.
+  }
+
+  // Pass 2: missing desired names. AdGuard v1.0.2 rejects creating a second
+  // client with the same IP/MAC, so adopt an existing client (managed orphan
+  // or legacy manual client) that overlaps the device's IP/MAC by renaming it
+  // in place. Unrelated manual clients are never touched.
+  for (const d of desired) {
+    if (allLiveByName.has(d.client.name)) continue;
     const desiredIdSet = new Set(canonicalIds(d.client.ids));
-    const reusable = orphanManaged.find(
-      (c) =>
-        !matchedOrphans.has(c.name) &&
-        canonicalIds(c.ids).some((id) => desiredIdSet.has(id))
-    );
-    if (reusable) {
-      matchedOrphans.add(reusable.name);
-      updates.push({ fromName: reusable.name, desired: d });
+    const candidate = live
+      .filter((c) => !usedLiveNames.has(c.name))
+      .map((c) => {
+        const ids = canonicalIds(c.ids);
+        const overlap = ids.filter((id) => desiredIdSet.has(id));
+        return {
+          c,
+          overlap: overlap.length,
+          exact: ids.length === desiredIdSet.size && overlap.length === desiredIdSet.size,
+        };
+      })
+      .filter((x) => x.overlap > 0)
+      .sort(
+        (a, b) =>
+          Number(b.exact) - Number(a.exact) ||
+          b.overlap - a.overlap ||
+          Number(isManagedClientName(b.c.name)) - Number(isManagedClientName(a.c.name)) ||
+          a.c.name.localeCompare(b.c.name)
+      )[0];
+    if (candidate) {
+      usedLiveNames.add(candidate.c.name);
+      updates.push({ fromName: candidate.c.name, desired: d });
     } else {
       adds.push(d);
     }
   }
 
-  const deletes = orphanManaged.filter((c) => !matchedOrphans.has(c.name));
+  const deletes = managedLive.filter(
+    (c) => !desiredNames.has(c.name) && !usedLiveNames.has(c.name)
+  );
   return { adds, updates, deletes };
 }
 
@@ -224,6 +250,57 @@ async function auditDeviceSync(
   }
 }
 
+/**
+ * When a legacy AdGuard client is adopted for an HH device that has no MAC yet,
+ * copy the legacy client's MAC into the device (and its sightings). This lets
+ * the device's managed client and rules carry both identifiers.
+ */
+async function backfillMacsFromAdoptions(
+  live: AdGuardClientRecord[],
+  changes: ClientChanges
+): Promise<number> {
+  const liveByName = new Map(live.map((c) => [c.name, c]));
+  let backfilled = 0;
+  for (const u of changes.updates) {
+    if (u.fromName === u.desired.client.name) continue;
+    const source = liveByName.get(u.fromName);
+    if (!source) continue;
+    const sourceMac =
+      (Array.isArray(source.ids) ? source.ids : [])
+        .map((id) => normalizeMac(String(id)))
+        .find((mac): mac is string => Boolean(mac)) ?? null;
+    if (!sourceMac) continue;
+
+    const device = await one<{ mac_address: string | null }>(
+      `SELECT mac_address FROM devices WHERE id = $1`,
+      [u.desired.deviceId]
+    );
+    if (!device || device.mac_address) continue;
+
+    const conflict = await one<{ id: string }>(
+      `SELECT id FROM devices WHERE mac_address = $1 AND id <> $2`,
+      [sourceMac, u.desired.deviceId]
+    );
+    if (conflict) continue;
+
+    await query(
+      `UPDATE devices SET mac_address = $2, updated_at = now() WHERE id = $1`,
+      [u.desired.deviceId, sourceMac]
+    );
+    await query(
+      `UPDATE device_sightings SET mac_address = $2
+       WHERE device_id = $1 AND mac_address IS NULL`,
+      [u.desired.deviceId, sourceMac]
+    );
+    const hasMac = u.desired.client.ids.some((id) => normalizeMac(id) === sourceMac);
+    if (!hasMac) {
+      u.desired.client.ids = [sourceMac, ...u.desired.client.ids];
+    }
+    backfilled += 1;
+  }
+  return backfilled;
+}
+
 export async function syncDevicesToAdGuard(
   options: DeviceSyncOptions = {}
 ): Promise<DeviceSyncResult> {
@@ -261,6 +338,7 @@ export async function syncDevicesToAdGuard(
       }
 
       const changes = computeClientChanges(desired, live);
+      const macsBackfilled = await backfillMacsFromAdoptions(live, changes);
       const errors: string[] = [];
 
       // 1. Update/rename and add desired clients before pushing rules.
@@ -312,14 +390,15 @@ export async function syncDevicesToAdGuard(
       lastSyncOk = true;
       lastSyncAt = new Date();
       lastSyncError = null;
-      lastPushedHash = hash;
+      lastPushedHash = desiredFingerprint(desired);
       await auditDeviceSync(actorId, 'DEVICE_ADGUARD_SYNC', {
         added,
         updated,
         deleted,
+        macsBackfilled,
         clientCount: desired.length,
       });
-      return { ok: true, added, updated, deleted, rules };
+      return { ok: true, added, updated, deleted, macsBackfilled, rules };
     } catch (err) {
       const message = (err as Error).message || String(err);
       lastSyncOk = false;

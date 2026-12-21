@@ -76,11 +76,11 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 
 ### Devices (`/admin/devices`) · Whitelist (`/admin/whitelist`) · Rules (`/admin/rules`) · Automation Logs (`/admin/automation`) · Settings (`/admin/settings`)
 - **Devices** (`/admin/devices`):
-  - Habit Hero owns the device list and configures AdGuard itself. Each active, configured device has a persistent AdGuard client named `hh-<device-name>` (sanitized, unique) with its internal LAN IP and MAC, targeted by rules using `$client=<client-name>`. Multiple clients may share an IP.
+  - Habit Hero owns the device list and configures AdGuard itself. Each active, configured device has a persistent AdGuard client named `hh-<device-name>` (sanitized, unique) with its internal LAN IP and MAC, targeted by rules using `$client=<client-name>`. AdGuard rejects duplicate client IP/MAC, so an overlapping legacy client is adopted in place.
   - Logins record the client IP: internal LAN IPv4 (`10.x`, `172.16-31.x`, `192.168.x`) can register/update a device and lookup the MAC in OPNsense ARP on the first sighting for that user; loopback and external IPs are recorded as sightings only (external shown per user) and never looked up in OPNsense or sent to AdGuard.
   - Add-device form lets admins configure a device for a user, including its internal IP and optional MAC (blank MAC tries OPNsense). Edit/Remove and active toggle.
   - Per user: external IP(s), **Block all devices** / **Unblock all devices**. Per device: **Block**, **Clear block**, **Unblock** (duration/forever + reason modal), Edit, Remove.
-  - **Check devices** (read-only) compares Habit Hero with live AdGuard clients, live rules, and OPNsense ARP, listing drift/orphans/conflicts. **Sync devices to AdGuard** fills missing MACs, reconciles managed `hh-` clients, pushes/verifies rules, and deletes stale `hh-` clients. Manual AdGuard clients are never modified.
+  - **Check devices** (read-only) compares Habit Hero with live AdGuard clients, live rules, and OPNsense ARP, listing drift/orphans/conflicts. **Sync devices to AdGuard** fills missing MACs, reconciles managed `hh-` clients, adopts a legacy manual client that shares a registered device's IP/MAC by renaming it to `hh-...` in place (AdGuard rejects duplicate IP/MAC), pushes/verifies rules, and deletes stale `hh-` clients. Unrelated manual AdGuard clients are never modified.
 - As specified in `spec.md` §3.B, plus **Settings**: AdGuard Home base URL + API credential, OPNsense API credential, "Test connection" buttons, household timezone. Per-user accounts/links (Keybr profile URL, etc.) live on `/admin/users`, not in Settings.
 
 ### Emergency Unblock Flow (admin-initiated, e.g. online class)

@@ -44,6 +44,7 @@ describe('Desired managed AdGuard clients', () => {
       name: 'hh-raiden-ipad',
       ids: ['44:67:52:03:df:8b', '10.22.33.140'],
       use_global_settings: true,
+      tags: [],
     });
   });
 });
@@ -88,6 +89,46 @@ describe('AdGuard client diffing', () => {
     ]);
     assert.strictEqual(movedIp.updates.length, 1);
     assert.strictEqual(movedIp.deletes.length, 0);
+  });
+
+  it('adopts a legacy manual client that owns the same IP or MAC by renaming it in place', () => {
+    const adoptedByIp = computeClientChanges(desired, [
+      { name: 'rtee-hp', ids: ['10.22.33.140', '44:67:52:03:df:8b'], tags: ['user_child'] },
+      { name: 'unrelated-manual', ids: ['10.22.33.200'] },
+    ]);
+    assert.strictEqual(adoptedByIp.adds.length, 0);
+    assert.strictEqual(adoptedByIp.deletes.length, 0);
+    assert.strictEqual(adoptedByIp.updates.length, 1);
+    assert.strictEqual(adoptedByIp.updates[0].fromName, 'rtee-hp');
+    assert.strictEqual(adoptedByIp.updates[0].desired.client.name, 'hh-raiden-ipad');
+
+    const adoptedByMac = computeClientChanges(desired, [
+      { name: 'legacy-ipad', ids: ['44:67:52:03:DF:8B', '10.22.33.200'] },
+    ]);
+    assert.strictEqual(adoptedByMac.adds.length, 0);
+    assert.strictEqual(adoptedByMac.updates[0].fromName, 'legacy-ipad');
+  });
+
+  it('leaves unrelated manual clients alone and still adds when no client overlaps', () => {
+    const changes = computeClientChanges(desired, [
+      { name: 'manual-only', ids: ['10.22.33.201', 'aa:bb:cc:dd:ee:ff'] },
+    ]);
+    assert.strictEqual(changes.adds.length, 1);
+    assert.strictEqual(changes.updates.length, 0);
+    assert.strictEqual(changes.deletes.length, 0);
+  });
+
+  it('clears stale tags on an existing managed client', () => {
+    const changes = computeClientChanges(desired, [
+      {
+        name: 'hh-raiden-ipad',
+        ids: ['44:67:52:03:df:8b', '10.22.33.140'],
+        use_global_settings: true,
+        tags: ['user_child'],
+      },
+    ]);
+    assert.strictEqual(changes.updates.length, 1);
+    assert.strictEqual(changes.updates[0].fromName, 'hh-raiden-ipad');
   });
 
   it('reports no changes when the live managed client matches', () => {

@@ -12,8 +12,8 @@ migration `004-device-sync.sql` and the related server/web code.
 - Habit Hero creates and maintains one AdGuard Home persistent client per managed
   device, named `hh-<device-name>` (sanitized and made unique).
 - Each AdGuard client is associated with the device's internal IP and MAC address.
-  AdGuard allows multiple clients to share an IP; Habit Hero targets each client
-  by its client name.
+  AdGuard Home rejects duplicate client IP/MAC, so Habit Hero targets each
+  client by its client name and adopts an overlapping legacy client in place.
 - All Habit Hero block/unblock rules are per-device custom rules targeting
   `$client=<client-name>`. The previous group `$ctag` rules are retired.
 - Admins can block/unblock one device, block/unblock all devices of a user, and
@@ -39,9 +39,12 @@ migration `004-device-sync.sql` and the related server/web code.
   never looked up in OPNsense, never attached to a device, and never sent to
   AdGuard.
 - **Managed AdGuard client**: a persistent AdGuard client whose name starts with
-  the reserved prefix `hh-`. Habit Hero only creates, updates, and deletes
-  `hh-` clients. Manually created clients and AdGuard auto-clients are never
-  modified.
+  the reserved prefix `hh-`. Habit Hero creates, updates, and deletes `hh-`
+  clients. A legacy manual client that shares an IP or MAC with a registered
+  Habit Hero device is adopted in place (renamed to the device's `hh-...` name,
+  identifiers updated, `use_global_settings = true`, tags cleared) because
+  AdGuard rejects duplicate IP/MAC across clients. Unrelated manual clients and
+  AdGuard auto-clients are never modified.
 - **Device group**: a row in `device_groups`. Still owns the blackout whitelist
   and an optional group-level force blackout/bypass. The legacy
   `adguard_ctag` column is retained for compatibility but is not used by the new
@@ -150,9 +153,28 @@ Extend `AdGuardClient` with persistent-client operations under `/control/clients
 
 - `name`: the device's `adguard_client_name`.
 - `ids`: `[mac_address, ip_address]`, dropping nulls and deduplicating. MACs are
-  lowercase colon-separated. Multiple clients may share an IP.
-- `tags`: none required (rules target the client name).
+  lowercase colon-separated. AdGuard rejects duplicate IP/MAC across clients, so
+  an overlapping existing client is adopted instead of duplicated.
+- `tags`: empty (rules target the client name; stale legacy tags are cleared).
 - `use_global_settings`: `true`.
+
+Adoption / takeover:
+
+- AdGuard Home v1.0.2 rejects creating a second client with the same IP or MAC.
+  When a desired `hh-` client does not exist but an existing client (managed
+  orphan or legacy manual client) overlaps one of the device's identifiers,
+  sync updates that client in place to the desired name/IDs/settings instead of
+  adding a new one.
+- Among overlapping candidates, an exact identifier match is preferred, then
+  the most overlapping identifiers, then a `hh-` managed client over a manual
+  client, then client name for determinism. Unrelated manual clients are
+  untouched.
+- If the adopted legacy client contains a MAC and the Habit Hero device has no
+  MAC yet, sync copies that MAC into `devices.mac_address` and the device's
+  sighting (unless another device already owns it), and includes it in the
+  adopted client IDs.
+- Check is read-only: a legacy client that will be adopted appears as client
+  `drift` (not as a blocking conflict) until Sync runs.
 
 Rules for eligible devices:
 
@@ -252,9 +274,10 @@ All routes remain admin-only except `/api/me`.
 ## 8. Check and sync mechanics
 
 - `syncDevicesToAdGuard` computes desired clients from the DB. It compares against
-  live managed `hh-` clients: add missing, update changed IDs/name, delete managed
-  clients with no desired device. Adds/updates happen before rule sync; stale
-  clients are deleted after rules are verified.
+  live clients: update changed IDs/name/tags, add missing when no client is
+  adoptable, adopt overlapping legacy/managed clients in place, and delete
+  managed clients with no desired device. Adds/updates/adoptions happen before
+  rule sync; stale managed clients are deleted after rules are verified.
 - Non-forced syncs skip when the desired client/rule state has not changed since
   the last successful push in this process (existing rule-sync pattern) so two
   Habit Hero instances sharing one AdGuard do not overwrite each other every tick.
@@ -294,10 +317,14 @@ All routes remain admin-only except `/api/me`.
 - Duplicate device IPs/MACs/legacy unowned devices: report in check; admin fixes.
 - AdGuard unreachable or rule verification fails: DB changes still save; manual
   sync reports error; background errors logged.
-- Shared IP clients are intentional; rules target client names.
+- Duplicate IP/MAC clients are rejected by AdGuard; an overlapping legacy client
+  is adopted in place, and rules target client names.
 - Rename/delete ordering avoids leaving devices unruly; stale `hh-` clients are
   removed.
-- Manual/non-`hh-` AdGuard clients and auto-clients are untouched.
+- Unrelated manual/non-`hh-` AdGuard clients and auto-clients are untouched.
+  A manual client that overlaps a registered device's IP/MAC is adopted
+  (renamed) by sync, so `rtee-hp` can become `hh-hp-omni14` and `deb1` can
+  become `hh-one-tester-device`.
 - Invalid/missing login IP: skip capture; login unaffected.
 - Proxy trust: IP capture uses Express's resolved client IP under the existing
   reverse-proxy configuration; deployments must not expose the app directly
@@ -343,5 +370,6 @@ All routes remain admin-only except `/api/me`.
 - An active redemption unlocks all of the redeeming user's active devices that are
   not force-blocked.
 - Check reports AdGuard client/rule drift and OPNsense MAC status without mutating
-  anything; sync repairs managed clients/rules and leaves manual clients untouched.
+  anything; sync repairs managed clients/rules, adopts overlapping legacy
+  clients, and leaves unrelated manual clients untouched.
 - `npm test` and `npm run build` pass.
