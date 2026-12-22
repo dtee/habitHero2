@@ -40,6 +40,23 @@ Seed targets: `work_types`, `access_packages`, ledger rules. All values are admi
 1. **Credits = minutes:** a kid can price rewards mentally with zero arithmetic, and every cost stays tweakable by editing one integer.
 2. **Khan at 2/exercise, capped:** rewards real completed work (not passive video-watching) while the cap stops grind-farming.
 3. **Chess and puzzles per unit, math per-problem:** chess pays 1 credit per minute up to 60 minutes/day; puzzles pay 1 credit per solved puzzle up to 10/day; math rewards discrete correct answers a parent can spot-check.
+
+## Early-bird bonus (per work type)
+
+Every work type can carry an optional **bonus window**: a start time, an end
+time, and a multiplier (all configurable in Admin → Work & Credit Rules).
+When work is submitted inside the window — measured against the household
+wall clock — credits are multiplied by the bonus multiplier.
+
+- Example: "Khan Academy — Fractions & Decimals" with window `00:00–11:00`
+  and multiplier `2` pays **2× credits** for exercises done before 11 AM.
+- The daily cap still counts **units**, not credits: a bonus never inflates
+  the daily unit limit, it only pays extra credits for in-window work.
+- End earlier than start means the window wraps past midnight (e.g.
+  `22:00–06:00` = evening/overnight bonus).
+- No window, or multiplier `1`, means today's behavior exactly.
+- Applies to both automated syncs and kid manual submissions (one shared
+  code path), and is shown in earn history as `bonus: early-bird bonus N× applied`.
 4. **Bulk discount on fixed blocks:** scheduled blocks match household routines and make saving up worthwhile, while flexible chunks stay slightly pricier per minute.
 5. **Indefinite rollover:** one of the few "save" mechanics kids actually use; no streaks/taxes needed for fairness.
 6. **No stacking:** one active pass keeps enforcement state simple and prevents double-earning windows.

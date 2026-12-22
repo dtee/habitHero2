@@ -297,7 +297,7 @@ router.post('/api/submissions', wrap(requireAuth, async (req, res) => {
   if (!workTypeId || !units || Number(units) <= 0) {
     return res.status(400).json({ error: 'workTypeId and positive units required' });
   }
-  let result: { credits: number; capped: boolean };
+  let result: { credits: number; capped: boolean; bonusApplied: boolean; bonusMultiplier: number };
   try {
     result = await computeCredits(workTypeId, user.id, Number(units));
   } catch (err) {
@@ -312,7 +312,13 @@ router.post('/api/submissions', wrap(requireAuth, async (req, res) => {
      RETURNING id`,
     [user.id, workTypeId, Number(units), result.credits, note ?? null]
   );
-  res.json({ submissionId: sub.rows[0].id, credits: result.credits, capped: result.capped });
+  res.json({
+    submissionId: sub.rows[0].id,
+    credits: result.credits,
+    capped: result.capped,
+    bonusApplied: result.bonusApplied,
+    bonusMultiplier: result.bonusMultiplier,
+  });
 }));
 
 // ---------- Kid: auto-check trigger ----------
@@ -873,18 +879,52 @@ router.get('/api/admin/work-types', wrap(requireAdmin, async (_req, res) => {
 }));
 
 router.post('/api/admin/work-types', wrap(requireAdmin, async (req, res) => {
-  const { name, unitLabel, creditPerUnit, dailyCapUnits, verificationMode, automationKey, autoApprove } = req.body ?? {};
+  const { name, unitLabel, creditPerUnit, dailyCapUnits, verificationMode, automationKey, autoApprove, bonusWindowStart, bonusWindowEnd, bonusMultiplier } = req.body ?? {};
   if (!name || !unitLabel || !creditPerUnit || !verificationMode) {
     return res.status(400).json({ error: 'name, unitLabel, creditPerUnit, verificationMode required' });
   }
+
+  // Early-bird bonus validation: HH:MM[:SS] times or null; multiplier >= 1.
+  const TIME_RE = /^([01]?\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+  const normalizeTime = (raw: unknown): string | null => {
+    if (raw === undefined || raw === null || raw === '') return null;
+    const s = String(raw).trim();
+    if (!TIME_RE.test(s)) return null;
+    const [h, m, sec] = s.split(':');
+    return `${h.padStart(2, '0')}:${m.padStart(2, '0')}:${(sec ?? '00').padStart(2, '0')}`;
+  };
+  const start = normalizeTime(bonusWindowStart);
+  const end = normalizeTime(bonusWindowEnd);
+  if ((bonusWindowStart !== undefined && bonusWindowStart !== null && bonusWindowStart !== '') && start === null) {
+    return res.status(400).json({ error: 'bonusWindowStart must be HH:MM or HH:MM:SS' });
+  }
+  if ((bonusWindowEnd !== undefined && bonusWindowEnd !== null && bonusWindowEnd !== '') && end === null) {
+    return res.status(400).json({ error: 'bonusWindowEnd must be HH:MM or HH:MM:SS' });
+  }
+  let multiplier = 1;
+  if (bonusMultiplier !== undefined && bonusMultiplier !== null && bonusMultiplier !== '') {
+    const m = Number(bonusMultiplier);
+    if (!Number.isFinite(m) || m < 1) {
+      return res.status(400).json({ error: 'bonusMultiplier must be a number >= 1' });
+    }
+    multiplier = Math.min(99, Math.max(1, m));
+  }
+
   await query(
-    `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units, verification_mode, automation_key, auto_approve)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units, verification_mode, automation_key, auto_approve, bonus_window_start, bonus_window_end, bonus_multiplier)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (name) DO UPDATE SET
        credit_per_unit = EXCLUDED.credit_per_unit,
        daily_cap_units = EXCLUDED.daily_cap_units,
-       auto_approve = EXCLUDED.auto_approve`,
-    [name, unitLabel, Number(creditPerUnit), dailyCapUnits ? Number(dailyCapUnits) : null, verificationMode, automationKey ?? null, autoApprove ?? false]
+       auto_approve = EXCLUDED.auto_approve,
+       bonus_window_start = EXCLUDED.bonus_window_start,
+       bonus_window_end = EXCLUDED.bonus_window_end,
+       bonus_multiplier = EXCLUDED.bonus_multiplier`,
+    [name, unitLabel, Number(creditPerUnit), dailyCapUnits ? Number(dailyCapUnits) : null, verificationMode, automationKey ?? null, autoApprove ?? false, start, end, multiplier]
+  );
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'WORK_TYPE_UPDATED', $2)`,
+    [(req.session as any).user.id, name]
   );
   res.json({ ok: true });
 }));

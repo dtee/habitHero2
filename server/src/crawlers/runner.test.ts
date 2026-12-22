@@ -255,4 +255,83 @@ describe('Multi-account automation loop', () => {
       },
     ]);
   });
+
+  it('marks bonus submissions in evidence and work attributes', async () => {
+    const bonusAdapter: ProviderAdapter = {
+      provider: 'keybr',
+      label: 'Keybr',
+      supportsWorkType: (key) => key === 'keybr',
+      async checkAccount() {
+        return {
+          items: [
+            {
+              workTypeId: 'wt-keybr',
+              units: 4,
+              evidence: { lessons: 2 },
+              nextWatermark: { lastSyncedAt: new Date(), lastCounter: 240, syncedDay: '2026-12-21' },
+            },
+          ],
+        };
+      },
+    };
+    const submissions: Array<{ evidence: Record<string, unknown>; units: number; credits: number }> = [];
+    const deps = {
+      ...makeDeps({ accounts: [account('acc-1', 'keybr', 'https://keybr/1')], adapters: [bonusAdapter] }),
+      computeCredits: async (_workTypeId, _userId, units) => ({
+        credits: units * 2 * 2, // bonus 2×
+        capped: false,
+        bonusApplied: true,
+        bonusMultiplier: 2,
+      }),
+      insertSubmission: async (sub) => {
+        submissions.push(sub);
+      },
+    } as RunnerDeps;
+    const result = await runAutoCheck('user-1', 'KID_BUTTON', deps);
+    assert.strictEqual(result.creditsAwarded, 16);
+    assert.strictEqual(submissions.length, 1);
+    assert.strictEqual(submissions[0].evidence.bonus_applied, true);
+    assert.strictEqual(submissions[0].evidence.bonus_multiplier, 2);
+    assert.strictEqual(submissions[0].credits, 16);
+    assert.deepStrictEqual(result.accounts[0].work, [
+      {
+        name: 'Keybr',
+        units: 4,
+        credits: 16,
+        attributes: { bonus: 'early-bird bonus 2× applied' },
+      },
+    ]);
+  });
+
+  it('leaves submissions untouched when no bonus applies', async () => {
+    const plainAdapter: ProviderAdapter = {
+      provider: 'keybr',
+      label: 'Keybr',
+      supportsWorkType: (key) => key === 'keybr',
+      async checkAccount() {
+        return {
+          items: [
+            {
+              workTypeId: 'wt-keybr',
+              units: 4,
+              evidence: { lessons: 2 },
+              nextWatermark: { lastSyncedAt: new Date(), lastCounter: 240, syncedDay: '2026-12-21' },
+            },
+          ],
+        };
+      },
+    };
+    const submissions: Array<{ evidence: Record<string, unknown> }> = [];
+    const deps = {
+      ...makeDeps({ accounts: [account('acc-1', 'keybr', 'https://keybr/1')], adapters: [plainAdapter] }),
+      computeCredits: async (_workTypeId, _userId, units) => ({ credits: units * 2, capped: false }),
+      insertSubmission: async (sub) => {
+        submissions.push(sub);
+      },
+    } as RunnerDeps;
+    const result = await runAutoCheck('user-1', 'KID_BUTTON', deps);
+    assert.strictEqual(result.creditsAwarded, 8);
+    assert.strictEqual(submissions[0].evidence.bonus_applied, undefined);
+    assert.strictEqual(result.accounts[0].work?.[0]?.attributes?.bonus, undefined);
+  });
 });

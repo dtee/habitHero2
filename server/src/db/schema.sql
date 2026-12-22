@@ -115,6 +115,9 @@ CREATE TABLE work_types (
     automation_key    TEXT UNIQUE,                     -- NULL = manual; else 'khan_fractions','keybr',...
     auto_approve      BOOLEAN NOT NULL DEFAULT false,
     is_active         BOOLEAN NOT NULL DEFAULT true,
+    bonus_window_start TIME,                           -- NULL = no bonus window configured
+    bonus_window_end   TIME,                           -- NULL = no bonus window configured
+    bonus_multiplier   NUMERIC(4,2) NOT NULL DEFAULT 1 CHECK (bonus_multiplier >= 1), -- early-bird bonus (household-tz wall clock)
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

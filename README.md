@@ -36,6 +36,9 @@ psql "$DATABASE_URL" -f server/src/db/migrations/006-khan-activity-auto-approve.
 # Existing database: apply the Lichess minutes + puzzles migration once
 psql "$DATABASE_URL" -f server/src/db/migrations/007-lichess-minutes-puzzles.sql
 
+# Existing database: apply the early-bird bonus migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/008-early-bird-bonus.sql
+
 # Seed initial data (work types, packages, whitelist)
 npx tsx server/src/db/seed.ts
 
@@ -117,6 +120,7 @@ web/                      # React + Vite + Tailwind frontend
 See `specs/credit-economy.md` for the full table. Summary:
 - 1 credit = 1 minute of internet
 - Daily earning ceiling ~112 credits (~1.9h internet)
+- Work types can carry an **early-bird bonus** (time window + credit multiplier, e.g. Khan fractions 2× before 11 AM), configured in Admin → Work & Credit Rules. The daily cap still counts units, so bonuses never inflate the daily limit.
 - Fixed blocks (Morning/Afternoon/Evening) at bulk discount vs flexible chunks
 - No stacking; unused minutes not refunded; indefinite rollover
 

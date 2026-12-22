@@ -79,7 +79,11 @@ export interface RunnerDeps {
     autoApprove: boolean;
     evidence: Record<string, unknown>;
   }): Promise<void>;
-  computeCredits(workTypeId: string, userId: string, units: number): Promise<{ credits: number; capped: boolean }>;
+  computeCredits(
+    workTypeId: string,
+    userId: string,
+    units: number
+  ): Promise<{ credits: number; capped: boolean; bonusApplied?: boolean; bonusMultiplier?: number }>;
   createRun(userId: string, trigger: RunTrigger): Promise<string>;
   finishRun(
     runId: string,
@@ -220,6 +224,8 @@ export async function runAutoCheck(
           if (!wt) continue;
 
           const computed = await deps.computeCredits(wt.id, userId, item.units);
+          const bonusApplied = computed.bonusApplied ?? false;
+          const bonusMultiplier = computed.bonusMultiplier ?? 1;
           await deps.insertSubmission({
             workTypeId: wt.id,
             userId,
@@ -233,6 +239,9 @@ export async function runAutoCheck(
               accountLabel: account.label,
               accountIdentifier: account.identifier,
               ...item.evidence,
+              ...(bonusApplied
+                ? { bonus_applied: true, bonus_multiplier: bonusMultiplier }
+                : {}),
             },
           });
           await deps.upsertWatermark(wt.id, account.id, item.nextWatermark);
@@ -243,7 +252,10 @@ export async function runAutoCheck(
             name: wt.name,
             units: item.units,
             credits: computed.credits,
-            attributes: item.attributes ?? {},
+            attributes: {
+              ...(item.attributes ?? {}),
+              ...(bonusApplied ? { bonus: `early-bird bonus ${bonusMultiplier}× applied` } : {}),
+            },
           });
         }
 
@@ -333,6 +345,8 @@ async function defaultInsertSubmission(input: {
   evidence: Record<string, unknown>;
 }): Promise<void> {
   const status = input.autoApprove ? 'APPROVED' : 'PENDING';
+  const bonusApplied = input.evidence.bonus_applied === true;
+  const bonusMultiplier = typeof input.evidence.bonus_multiplier === 'number' ? input.evidence.bonus_multiplier : 1;
   const sub = await query<{ id: string }>(
     `INSERT INTO work_submissions
        (user_id, user_account_id, work_type_id, units_claimed, credits_calculated, source, status, evidence_json)
@@ -352,7 +366,10 @@ async function defaultInsertSubmission(input: {
     await appendLedger({
       userId: input.userId,
       delta: input.credits,
-      reason: `Auto-approved: work type ${input.workTypeId}`,
+      reason:
+        bonusApplied
+          ? `Auto-approved: work type ${input.workTypeId} (bonus ${bonusMultiplier}×)`
+          : `Auto-approved: work type ${input.workTypeId}`,
       submissionId: sub.rows[0].id,
     });
   }
@@ -405,7 +422,15 @@ export const defaultRunnerDeps: RunnerDeps = {
     );
   },
   insertSubmission: defaultInsertSubmission,
-  computeCredits,
+  async computeCredits(
+    workTypeId: string,
+    userId: string,
+    units: number,
+    now?: Date
+  ): Promise<{ credits: number; capped: boolean; bonusApplied?: boolean; bonusMultiplier?: number }> {
+    const settings = await getSettings();
+    return computeCredits(workTypeId, userId, units, now, settings.timezone);
+  },
   async createRun(userId: string, trigger: RunTrigger): Promise<string> {
     const res = await query<{ id: string }>(
       `INSERT INTO automation_runs (trigger, status, user_id) VALUES ($1, 'RUNNING', $2) RETURNING id`,

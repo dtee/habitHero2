@@ -10,3 +10,4 @@
 - Keybr and Khan Academy automated work types now auto-approve credits immediately on Sync instead of waiting in the admin approval queue.
 - Khan Academy now also rewards Programming sessions and Videos/Walkthroughs/Articles, and Keybr carries leftover seconds between syncs so short sessions count.
 - Lichess chess now pays 1 credit per minute (cap 60 minutes/day) and is auto-approved; solved Lichess puzzles pay 1 credit each under the new `Chess Puzzles (Lichess)` work type (cap 10/day).
+- Work types can now have an **early-bird bonus**: a configurable time window with a credit multiplier (e.g. Khan Academy fractions pay 2× when done before 11 AM). Configured per work type in Admin → Work & Credit Rules; the daily cap still counts units, so bonuses never inflate the daily limit. Applies to automated syncs and manual submissions, and shows in earn history as `bonus: early-bird bonus N× applied`.
