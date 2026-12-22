@@ -71,6 +71,7 @@ function makeDeps(input: {
   adapters: ProviderAdapter[];
   submissions?: Array<{ accountId: string; workTypeId: string; units: number; credits: number }>;
   watermarks?: Map<string, WatermarkState>;
+  triggers?: string[];
 }): RunnerDeps {
   const submissions = input.submissions ?? [];
   const watermarks = input.watermarks ?? new Map<string, WatermarkState>();
@@ -95,7 +96,10 @@ function makeDeps(input: {
       const allowed = cap === null ? units : Math.min(units, Math.max(0, cap - used));
       return { credits: Math.round(allowed * wt.credit_per_unit), capped: allowed < units };
     },
-    createRun: async () => 'run-1',
+    createRun: async (_userId, trigger) => {
+      input.triggers?.push(trigger);
+      return 'run-1';
+    },
     finishRun: async (_runId, status, _summary, _credits, error) => {
       finished.push({ status, error });
     },
@@ -184,5 +188,71 @@ describe('Multi-account automation loop', () => {
     const result = await runAutoCheck('user-1', 'KID_BUTTON', deps);
     assert.strictEqual(result.status, 'FAILED');
     assert.match(result.error ?? '', /No linked accounts/);
+  });
+
+  it('runs only the requested account and records the ACCOUNT_SYNC trigger', async () => {
+    const calls: string[] = [];
+    const triggers: string[] = [];
+    const deps = makeDeps({
+      accounts: [account('acc-1', 'keybr', 'https://keybr/1'), account('acc-2', 'keybr', 'https://keybr/2')],
+      adapters: [makeKeybrAdapter(() => 3, calls)],
+      triggers,
+    });
+    const result = await runAutoCheck('user-1', 'ACCOUNT_SYNC', deps, { accountId: 'acc-2' });
+    assert.deepStrictEqual(calls, ['acc-2']);
+    assert.deepStrictEqual(triggers, ['ACCOUNT_SYNC']);
+    assert.strictEqual(result.accounts.length, 1);
+    assert.strictEqual(result.accounts[0].accountId, 'acc-2');
+    // No "provider has no linked account" noise for a single-account sync.
+    assert.ok(result.accounts.every((a) => a.accountId === 'acc-2'));
+  });
+
+  it('fails clearly when the requested account is not this user\'s active account', async () => {
+    const calls: string[] = [];
+    const deps = makeDeps({
+      accounts: [account('acc-1', 'keybr', 'https://keybr/1')],
+      adapters: [makeKeybrAdapter(() => 3, calls)],
+    });
+    const result = await runAutoCheck('user-1', 'ACCOUNT_SYNC', deps, { accountId: 'someone-else' });
+    assert.deepStrictEqual(calls, []);
+    assert.strictEqual(result.status, 'FAILED');
+    assert.match(result.error ?? '', /Account not found or inactive/);
+  });
+
+  it('surfaces collected site attributes and per-work detail in the summary', async () => {
+    const attrAdapter: ProviderAdapter = {
+      provider: 'keybr',
+      label: 'Keybr',
+      supportsWorkType: (key) => key === 'keybr',
+      async checkAccount() {
+        return {
+          attributes: { 'time today': '1:02:03', lessons: 12 },
+          items: [
+            {
+              workTypeId: 'wt-keybr',
+              units: 5,
+              evidence: {},
+              attributes: { 'time today': '1:02:03', lessons: 12, 'minutes earned': 5 },
+              nextWatermark: { lastSyncedAt: new Date(), lastCounter: 300, syncedDay: '2026-12-21' },
+            },
+          ],
+        };
+      },
+    };
+    const deps = makeDeps({
+      accounts: [account('acc-1', 'keybr', 'https://keybr/1')],
+      adapters: [attrAdapter],
+    });
+    const result = await runAutoCheck('user-1', 'KID_BUTTON', deps);
+    assert.strictEqual(result.accounts[0].status, 'ok');
+    assert.deepStrictEqual(result.accounts[0].attributes, { 'time today': '1:02:03', lessons: 12 });
+    assert.deepStrictEqual(result.accounts[0].work, [
+      {
+        name: 'Keybr',
+        units: 5,
+        credits: 10,
+        attributes: { 'time today': '1:02:03', lessons: 12, 'minutes earned': 5 },
+      },
+    ]);
   });
 });

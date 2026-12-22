@@ -12,10 +12,50 @@ import type {
   WatermarkState,
 } from './types.js';
 
+export interface KeybrStats {
+  seconds: number;
+  lessons: number | null;
+}
+
+/** Format seconds as H:MM:SS for display. */
+export function formatDuration(totalSeconds: number): string {
+  const s = Math.max(0, Math.round(totalSeconds));
+  const hours = Math.floor(s / 3600);
+  const minutes = Math.floor((s % 3600) / 60);
+  const seconds = s % 60;
+  return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+/**
+ * Parse the stats texts scraped from a Keybr profile page.
+ * Time is required; lessons is optional (null when not present/parseable).
+ */
+export function parseKeybrStats(statsTexts: string[]): KeybrStats {
+  const joined = statsTexts.join(' ');
+  const timeMatch = joined.match(/Time\s*:\s*([\d:]+)/i);
+  if (!timeMatch) throw new Error('Could not parse Time from Keybr stats');
+  const parts = timeMatch[1].split(':').map(Number);
+  if (!parts.length || parts.some((p) => !Number.isFinite(p))) {
+    throw new Error('Could not parse Time from Keybr stats');
+  }
+  let seconds = 0;
+  if (parts.length === 3) seconds = parts[0] * 3600 + parts[1] * 60 + parts[2];
+  else if (parts.length === 2) seconds = parts[0] * 60 + parts[1];
+  else seconds = parts[0];
+
+  let lessons: number | null = null;
+  const lessonMatch = joined.match(/Lessons?\s*:?\s*(\d+)/i) ?? joined.match(/(\d+)\s+lessons?/i);
+  if (lessonMatch) {
+    const n = Number(lessonMatch[1]);
+    if (Number.isFinite(n)) lessons = n;
+  }
+  return { seconds, lessons };
+}
+
 export class KeybrCrawler {
   constructor(private profileUrl: string) {}
 
-  async getTodaySeconds(): Promise<number> {
+  async getTodayStats(): Promise<KeybrStats> {
     const browser = await getBrowser();
     const page = await browser.newPage();
     try {
@@ -33,14 +73,14 @@ export class KeybrCrawler {
       }
       if (!statsTexts.length) throw new Error('No "Time:" + "Lessons" stats found');
 
-      // Parse "Time:HH:MM:SS" from the stats text
-      const timeMatch = statsTexts.join(' ').match(/Time:([\d:]+)/);
-      if (!timeMatch) throw new Error('Could not parse Time from Keybr stats');
-      const [hours, minutes, seconds] = timeMatch[1].split(':').map(Number);
-      return hours * 3600 + minutes * 60 + seconds;
+      return parseKeybrStats(statsTexts);
     } finally {
       await browser.close();
     }
+  }
+
+  async getTodaySeconds(): Promise<number> {
+    return (await this.getTodayStats()).seconds;
   }
 }
 
@@ -61,7 +101,7 @@ export function computeKeybrDelta(
   const baselineSeconds =
     watermark && normalizeDateOnly(watermark.syncedDay) === today ? watermark.lastCounter : 0;
   const deltaSeconds = Math.max(0, currentSeconds - baselineSeconds);
-  const deltaMinutes = Math.round(deltaSeconds / 60);
+  const deltaMinutes = Math.floor(deltaSeconds / 60);
   if (deltaMinutes <= 0) {
     return { deltaMinutes: 0, baselineSeconds, nextWatermark: null };
   }
@@ -70,7 +110,8 @@ export function computeKeybrDelta(
     baselineSeconds,
     nextWatermark: {
       lastSyncedAt: now,
-      lastCounter: currentSeconds,
+      // Advance only by whole minutes so leftover seconds carry to the next sync.
+      lastCounter: baselineSeconds + deltaMinutes * 60,
       syncedDay: today,
     },
   };
@@ -79,20 +120,28 @@ export function computeKeybrDelta(
 export const keybrAdapter: ProviderAdapter = {
   provider: 'keybr',
   label: 'Keybr',
+  identifierHint: 'Keybr profile URL (https://keybr.com/profile/...)',
+  requiresSecret: false,
   supportsWorkType: (automationKey) => automationKey === 'keybr',
   async checkAccount(context: AccountCheckContext): Promise<AccountCheckResult> {
     const workType = context.workTypes.find((w) => w.automation_key === 'keybr');
     if (!workType) return { items: [] };
 
     const crawler = new KeybrCrawler(context.account.identifier);
-    const currentSeconds = await crawler.getTodaySeconds();
+    const stats = await crawler.getTodayStats();
+    const currentSeconds = stats.seconds;
     const now = new Date();
     const today = localDateString(now, context.timezone);
     const watermark = context.watermarks.get(workType.id) ?? null;
     const delta = computeKeybrDelta(currentSeconds, watermark, today, now);
-    if (!delta.nextWatermark) return { items: [] };
+    const accountAttributes: Record<string, string | number> = {
+      'time today': formatDuration(currentSeconds),
+      lessons: stats.lessons ?? 'unknown',
+    };
+    if (!delta.nextWatermark) return { items: [], attributes: accountAttributes };
 
     return {
+      attributes: accountAttributes,
       items: [
         {
           workTypeId: workType.id,
@@ -100,10 +149,16 @@ export const keybrAdapter: ProviderAdapter = {
           evidence: {
             profileUrl: context.account.identifier,
             keybrSeconds: currentSeconds,
+            keybrLessons: stats.lessons,
             baselineSeconds: delta.baselineSeconds,
             deltaMinutes: delta.deltaMinutes,
           },
           nextWatermark: delta.nextWatermark,
+          attributes: {
+            'time today': formatDuration(currentSeconds),
+            lessons: stats.lessons ?? 'unknown',
+            'minutes earned': delta.deltaMinutes,
+          },
         },
       ],
     };

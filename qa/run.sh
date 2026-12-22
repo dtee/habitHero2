@@ -248,6 +248,17 @@ echo "  automation run: $(echo "$AUTO" | head -c 200)" | tee -a "$RESULTS"
 STATUS=$(jget "$AUTO" ".status")
 [ -n "$STATUS" ] && pass "automation run returns a status ($STATUS)" || fail "automation run failed to return"
 
+# ---------- T14b Linked accounts (providers + sync guards) ----------
+log "--- T14b Linked accounts ---"
+PROV=$(curl -s "$BASE/api/providers" -b /tmp/qa_kid.txt)
+PROV_N=$(python3 -c "import json,sys; print(len(json.loads(sys.argv[1]).get('providers',[])))" "$PROV" 2>/dev/null || echo 0)
+[ "$PROV_N" -ge 3 ] && pass "providers endpoint lists supported providers ($PROV_N)" || fail "providers endpoint: $PROV"
+ZERO_UUID="00000000-0000-0000-0000-000000000000"
+NACC=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/accounts/$ZERO_UUID/sync" -b /tmp/qa_kid.txt)
+[ "$NACC" = "404" ] && pass "self sync unknown account -> 404" || fail "self sync unknown account got $NACC"
+NACC2=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/admin/users/$ZERO_UUID/accounts/$ZERO_UUID/sync" -b /tmp/qa_adm.txt)
+[ "$NACC2" = "404" ] && pass "admin sync unknown account -> 404" || fail "admin sync unknown account got $NACC2"
+
 # ---------- T15: History ----------
 log "--- T15 History ---"
 HIST=$(curl -s "$BASE/api/history" -b /tmp/qa_kid.txt)

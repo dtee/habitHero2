@@ -27,6 +27,12 @@ psql "$DATABASE_URL" -f server/src/db/migrations/002-user-accounts.sql
 # Existing database: apply the device/AdGuard client migration once
 psql "$DATABASE_URL" -f server/src/db/migrations/004-device-sync.sql
 
+# Existing database: apply the account-sync trigger migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/005-account-sync-trigger.sql
+
+# Existing database: apply the Khan activity + auto-approve migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/006-khan-activity-auto-approve.sql
+
 # Seed initial data (work types, packages, whitelist)
 npx tsx server/src/db/seed.ts
 
@@ -80,7 +86,7 @@ login using OpenID Connect Authorization Code Flow with PKCE (`S256`):
 6. `POST /auth/logout` destroys the local session and clears the cookie.
 
 Integration credentials (AdGuard, OPNsense, Browserless) are stored in the `settings` table, editable via `/admin/settings` — not in env files.
-Per-user external accounts are stored in `user_accounts` and editable via `/admin/users`. A user may link multiple accounts per provider (multiple Keybr profiles, multiple Khan Academy accounts, multiple Lichess usernames). Each account has its own watermark; "Check My Work" loops over all active accounts of the signed-in user and reports each result separately.
+Per-user external accounts are stored in `user_accounts` and editable via `/admin/users` (admins manage any user) and the **Linked Accounts** page at `/accounts` (every signed-in user manages their own). The provider field is a dropdown limited to providers with a crawler adapter. A user may link multiple accounts per provider (multiple Keybr profiles, multiple Khan Academy accounts, multiple Lichess usernames). Each account has its own watermark. Per-account **Sync** collects today's work, awards credits for that account, and shows the site's collected attributes; "Check My Work" loops over all active accounts of the signed-in user and reports each result separately. Active linked accounts are also synced automatically every 2 hours between 08:00 and 20:00 (household timezone from settings, read at server startup).
 
 - **Keybr**: add the profile URL (public page).
 - **Khan Academy**: add a username/profile URL for reference plus that account's session cookies JSON. Cookies are encrypted at rest and never returned by the API; refresh them in `/admin/users` when the check reports an expired session.

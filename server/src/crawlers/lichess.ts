@@ -88,6 +88,17 @@ export function computeLichessBlocks(
   };
 }
 
+/** Display attributes for the account's games today. */
+export function summarizeLichess(
+  seconds: number,
+  gameCount: number
+): Record<string, string | number> {
+  return {
+    'games today': gameCount,
+    'minutes today': Math.round(seconds / 60),
+  };
+}
+
 async function fetchGames(username: string, sinceMs: number): Promise<LichessGame[]> {
   const params = new URLSearchParams({
     since: String(sinceMs),
@@ -123,6 +134,8 @@ async function fetchGames(username: string, sinceMs: number): Promise<LichessGam
 export const lichessAdapter: ProviderAdapter = {
   provider: 'lichess',
   label: 'Lichess',
+  identifierHint: 'Lichess username',
+  requiresSecret: false,
   supportsWorkType: (automationKey) => automationKey === 'lichess',
   async checkAccount(context: AccountCheckContext): Promise<AccountCheckResult> {
     const workTypes = context.workTypes.filter((w) => w.automation_key === 'lichess');
@@ -135,6 +148,7 @@ export const lichessAdapter: ProviderAdapter = {
     const { seconds, gameCount } = sumLichessSeconds(games, today, context.timezone);
 
     const items: AccountCheckResult['items'] = [];
+    const accountAttributes = summarizeLichess(seconds, gameCount);
     for (const workType of workTypes) {
       const watermark = context.watermarks.get(workType.id) ?? null;
       const result = computeLichessBlocks(seconds, watermark, today, now);
@@ -150,8 +164,12 @@ export const lichessAdapter: ProviderAdapter = {
           blocks: result.blocks,
         },
         nextWatermark: result.nextWatermark,
+        attributes: {
+          ...accountAttributes,
+          'blocks earned': result.blocks,
+        },
       });
     }
-    return { items };
+    return { items, attributes: accountAttributes };
   },
 };

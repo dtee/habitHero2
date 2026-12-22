@@ -214,13 +214,69 @@ export async function syncAdguard() {
 }
 
 // Admin: users & per-user linked accounts (multiple per provider allowed)
+export interface ProviderInfo {
+  id: string;
+  label: string;
+  identifierHint: string;
+  requiresSecret: boolean;
+}
+
+export interface AccountInput {
+  provider: string;
+  label?: string;
+  identifier: string;
+  secret?: string;
+}
+
+export interface AccountUpdate {
+  provider?: string;
+  label?: string;
+  identifier?: string;
+  secret?: string;
+  clearSecret?: boolean;
+  isActive?: boolean;
+}
+
+export async function getProviders(): Promise<{ providers: ProviderInfo[] }> {
+  return api('/api/providers');
+}
+
+// Self-service linked accounts (any signed-in user, own accounts only)
+export async function getMyAccounts() {
+  return api('/api/accounts');
+}
+
+export async function saveMyAccount(data: AccountInput) {
+  return api('/api/accounts', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function updateMyAccount(accountId: string, data: AccountUpdate) {
+  return api(`/api/accounts/${accountId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deleteMyAccount(accountId: string) {
+  return api(`/api/accounts/${accountId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function syncMyAccount(accountId: string) {
+  return api(`/api/accounts/${accountId}/sync`, { method: 'POST' });
+}
+
 export async function getUsers() {
   return api('/api/admin/users');
 }
 
 export async function saveUserAccount(
   userId: string,
-  data: { provider: string; label?: string; identifier: string; secret?: string }
+  data: AccountInput
 ) {
   return api(`/api/admin/users/${userId}/accounts`, {
     method: 'POST',
@@ -231,14 +287,7 @@ export async function saveUserAccount(
 export async function updateUserAccount(
   userId: string,
   accountId: string,
-  data: {
-    provider?: string;
-    label?: string;
-    identifier?: string;
-    secret?: string;
-    clearSecret?: boolean;
-    isActive?: boolean;
-  }
+  data: AccountUpdate
 ) {
   return api(`/api/admin/users/${userId}/accounts/${accountId}`, {
     method: 'PATCH',
@@ -249,5 +298,11 @@ export async function updateUserAccount(
 export async function deleteUserAccount(userId: string, accountId: string) {
   return api(`/api/admin/users/${userId}/accounts/${accountId}`, {
     method: 'DELETE',
+  });
+}
+
+export async function syncUserAccount(userId: string, accountId: string) {
+  return api(`/api/admin/users/${userId}/accounts/${accountId}/sync`, {
+    method: 'POST',
   });
 }

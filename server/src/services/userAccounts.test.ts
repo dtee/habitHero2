@@ -67,12 +67,41 @@ describe('User account validation', () => {
     assert.strictEqual(parseKhanCookies(JSON.stringify([{ name: 'x' }])), null);
   });
 
+  it('accepts a raw Cookie header or copied cURL command', () => {
+    const fromHeader = parseKhanCookies('KAID=abc%3D; ka_sessionid=xyz; empty=');
+    assert.ok(fromHeader && fromHeader.length === 3);
+    assert.deepStrictEqual(fromHeader[0], {
+      name: 'KAID',
+      value: 'abc%3D',
+      domain: '.khanacademy.org',
+      path: '/',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'Lax',
+    });
+    assert.strictEqual(fromHeader[2].value, '');
+
+    const labeled = parseKhanCookies('Cookie: KAID=abc; x=y');
+    assert.ok(labeled && labeled.length === 2);
+
+    const fromCurl = parseKhanCookies(
+      "curl 'https://www.khanacademy.org/profile/me/progress' -H 'cookie: KAID=abc; sec=1'"
+    );
+    assert.ok(fromCurl && fromCurl.length === 2);
+    assert.strictEqual(fromCurl[0].name, 'KAID');
+    assert.strictEqual(fromCurl[1].name, 'sec');
+  });
+
   it('normalizes provider secrets and reports errors', () => {
     const ok = normalizeSecretForProvider('khan_academy', JSON.stringify([
       { name: 'KAID', value: 'abc', domain: '.khanacademy.org' },
     ]));
     assert.ok(ok.value && !ok.error);
     assert.strictEqual(parseKhanCookies(ok.value!)?.length, 1);
+
+    const header = normalizeSecretForProvider('khan_academy', '  KAID=abc; sec=1  ');
+    assert.ok(header.value && !header.error);
+    assert.strictEqual(parseKhanCookies(header.value!)?.length, 2);
 
     const bad = normalizeSecretForProvider('khan_academy', '[{"name":"x"}]');
     assert.strictEqual(bad.value, null);

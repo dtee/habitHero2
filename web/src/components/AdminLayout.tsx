@@ -15,6 +15,7 @@ const NAV: NavItem[] = [
   { to: '/admin/rules', label: 'Rules' },
   { to: '/admin/automation', label: 'Automation Logs' },
   { to: '/admin/users', label: 'Users & Links' },
+  { to: '/accounts', label: 'My Linked Accounts' },
   { to: '/admin/settings', label: 'Settings' },
 ];
 

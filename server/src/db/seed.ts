@@ -79,10 +79,12 @@ async function seed() {
   // --- Work types (credit-economy.md §2) -----------------------------------
   const workTypes = [
     // name, unit, credit/unit, daily cap, mode, automation_key, auto_approve
-    ['Khan Academy — Fractions & Decimals', 'exercise', 2, 8, 'AUTO', 'khan_fractions', false],
-    ['Khan Academy — Multiplication & Division', 'exercise', 2, 8, 'AUTO', 'khan_mult_div', false],
-    ['Khan Academy — Word Problems (mixed)', 'exercise', 2, 4, 'AUTO', 'khan_word_problems', false],
-    ['Keybr Typing Practice', 'minute', 1, 30, 'AUTO', 'keybr', false],
+    ['Khan Academy — Fractions & Decimals', 'exercise', 2, 8, 'AUTO', 'khan_fractions', true],
+    ['Khan Academy — Multiplication & Division', 'exercise', 2, 8, 'AUTO', 'khan_mult_div', true],
+    ['Khan Academy — Word Problems (mixed)', 'exercise', 2, 4, 'AUTO', 'khan_word_problems', true],
+    ['Khan Academy — Programming', 'activity', 2, 8, 'AUTO', 'khan_programming', true],
+    ['Khan Academy — Videos & Walkthroughs', 'activity', 1, 8, 'AUTO', 'khan_learning', true],
+    ['Keybr Typing Practice', 'minute', 1, 30, 'AUTO', 'keybr', true],
     ['Chess (Lichess / Chess.com)', '5-minute block', 1, 12, 'HYBRID', 'lichess', false],
     ['Math Problems', 'problem', 1, 20, 'MANUAL', null, false],
     ['Bonus: Tidy Room / Help Chore', 'task', 10, 2, 'MANUAL', null, false],

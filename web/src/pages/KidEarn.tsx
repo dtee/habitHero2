@@ -4,6 +4,15 @@ import { getMe, submitWork, runAutoCheck } from '../api';
 interface AutoLine {
   text: string;
   tone: 'good' | 'bad' | 'muted';
+  sub?: string[];
+}
+
+function formatAttributes(attrs: unknown): string {
+  if (!attrs || typeof attrs !== 'object') return '';
+  return Object.entries(attrs as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '' && v !== 'unknown')
+    .map(([k, v]) => `${k}: ${String(v)}`)
+    .join(' · ');
 }
 
 export default function KidEarn() {
@@ -38,9 +47,23 @@ export default function KidEarn() {
           accounts.map((a: any): AutoLine => {
             const who = `${a.provider}${a.label ? ` (${a.label})` : ''}`;
             if (a.status === 'ok') {
+              const attrs = formatAttributes(a.attributes);
+              const work: Array<{ name: string; credits: number; attributes: unknown }> = Array.isArray(
+                a.work
+              )
+                ? a.work
+                : [];
+              const sub = work.map((w) => {
+                const wAttrs = formatAttributes(w.attributes);
+                return `${w.name}: ${wAttrs ? `${wAttrs} → ` : ''}+${w.credits} cr`;
+              });
               return {
-                text: a.credits > 0 ? `+${a.credits} credits (${who})` : `No new work detected (${who})`,
+                text:
+                  a.credits > 0
+                    ? `+${a.credits} credits (${who})${attrs ? ` · ${attrs}` : ''}`
+                    : `No new work detected (${who})${attrs ? ` · ${attrs}` : ''}`,
                 tone: a.credits > 0 ? 'good' : 'muted',
+                sub,
               };
             }
             if (a.status === 'error') {
@@ -105,18 +128,28 @@ export default function KidEarn() {
         {autoLines.length > 0 && (
           <div className="mt-2 space-y-1">
             {autoLines.map((line, idx) => (
-              <p
-                key={idx}
-                className={`text-sm font-medium ${
-                  line.tone === 'good'
-                    ? 'text-green-600'
-                    : line.tone === 'bad'
-                      ? 'text-red-600'
-                      : 'text-gray-500'
-                }`}
-              >
-                {line.text}
-              </p>
+              <div key={idx}>
+                <p
+                  className={`text-sm font-medium ${
+                    line.tone === 'good'
+                      ? 'text-green-600'
+                      : line.tone === 'bad'
+                        ? 'text-red-600'
+                        : 'text-gray-500'
+                  }`}
+                >
+                  {line.text}
+                </p>
+                {line.sub && line.sub.length > 0 && (
+                  <div className="pl-3 mt-0.5 space-y-0.5">
+                    {line.sub.map((s, i) => (
+                      <p key={i} className="text-xs text-gray-500">
+                        {s}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
             ))}
           </div>
         )}

@@ -37,10 +37,14 @@ export interface WorkTypeObservation {
   units: number;
   evidence: Record<string, unknown>;
   nextWatermark: WatermarkState;
+  /** Site attributes collected for this work item (e.g. lessons, time today). */
+  attributes?: Record<string, string | number>;
 }
 
 export interface AccountCheckResult {
   items: WorkTypeObservation[];
+  /** Site attributes collected for the account today, shown even with no new work. */
+  attributes?: Record<string, string | number>;
   /** Updated secret (for example refreshed Khan cookies), if it changed. */
   refreshedSecret?: string;
 }
@@ -48,6 +52,10 @@ export interface AccountCheckResult {
 export interface ProviderAdapter {
   provider: string;
   label: string;
+  /** Placeholder/help text for the account identifier field. */
+  identifierHint?: string;
+  /** True when the provider needs a saved session/cookie secret. */
+  requiresSecret?: boolean;
   supportsWorkType(automationKey: string): boolean;
   checkAccount(context: AccountCheckContext): Promise<AccountCheckResult>;
 }

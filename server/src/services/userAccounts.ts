@@ -100,8 +100,54 @@ function normalizeCookie(raw: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Parse a Khan Academy session cookie secret. Accepts either a JSON array of
- * cookies or a Playwright storage-state object `{ cookies: [...] }`.
+ * Extract a Cookie request header from a copied cURL command, when present.
+ */
+function extractCookieHeader(raw: string): string {
+  const match =
+    raw.match(/(?:-H|--header)\s+['"]cookie:\s*([^'"]+)['"]/i) ??
+    raw.match(/(?:-b|--cookie)\s+['"]([^'"]+)['"]/i);
+  return match ? match[1] : raw;
+}
+
+/**
+ * Parse a raw `name=value; name2=value2` Cookie header (also accepts a leading
+ * `Cookie:` label) into Playwright cookie objects for khanacademy.org.
+ */
+export function parseCookieHeader(
+  raw: string,
+  domain = '.khanacademy.org'
+): Array<Record<string, unknown>> {
+  let header = raw.trim();
+  if (/^cookie\s*:/i.test(header)) header = header.replace(/^cookie\s*:/i, '').trim();
+  if (!header) return [];
+  const cookies: Array<Record<string, unknown>> = [];
+  for (const part of header.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1).trim();
+    if (!name) continue;
+    cookies.push({
+      name,
+      value,
+      domain,
+      path: '/',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'Lax',
+    });
+  }
+  return cookies;
+}
+
+/**
+ * Parse a Khan Academy session cookie secret. Accepts:
+ *  - a JSON array of cookies,
+ *  - a Playwright storage-state object `{ cookies: [...] }`,
+ *  - a raw `Cookie:` request header (`KAID=...; ...`),
+ *  - a copied cURL command containing a Cookie header.
  * Returns the cleaned cookie array, or null when malformed/empty.
  */
 export function parseKhanCookies(raw: string): Array<Record<string, unknown>> | null {
@@ -109,7 +155,9 @@ export function parseKhanCookies(raw: string): Array<Record<string, unknown>> | 
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return null;
+    const header = extractCookieHeader(raw);
+    const headerCookies = parseCookieHeader(header);
+    return headerCookies.length ? headerCookies : null;
   }
 
   let source: unknown = parsed;
@@ -143,7 +191,8 @@ export function normalizeSecretForProvider(
     if (!cookies) {
       return {
         value: null,
-        error: 'secret must be a JSON cookie array or { cookies: [...] } with name, value and domain/url',
+        error:
+          'secret must be a raw Cookie header (name=value; ...), a copied cURL command, a JSON cookie array, or { cookies: [...] } with name, value and domain/url',
       };
     }
     return { value: JSON.stringify(cookies) };

@@ -143,10 +143,11 @@ export default function KidHome() {
       </div>
 
       {/* Quick Actions */}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <Link to="/earn" className="btn btn-primary flex-1 text-center">Check My Work</Link>
         <Link to="/store" className="btn btn-success flex-1 text-center">Redeem Credits</Link>
         <Link to="/history" className="btn btn-secondary flex-1 text-center">History</Link>
+        <Link to="/accounts" className="btn btn-secondary flex-1 text-center">Linked Accounts</Link>
       </div>
     </div>
   );

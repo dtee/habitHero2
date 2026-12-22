@@ -35,11 +35,21 @@ export class KhanCrawler {
 
   async getExerciseSessions(): Promise<KhanCrawlResult> {
     const browser = await getBrowser();
-    const context = await browser.newContext();
+    // Khan Academy serves a "Client Challenge" page to the default headless
+    // profile. A normal Chrome user agent, viewport and locale let the
+    // challenge script resolve so the real progress page loads.
+    const context = await browser.newContext({
+      userAgent:
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      viewport: { width: 1280, height: 800 },
+      locale: 'en-US',
+      extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
+    });
     const page = await context.newPage();
 
     const sessions: ExerciseSession[] = [];
     const pending: Array<Promise<void>> = [];
+    let firstActivityResolved = false;
 
     // Intercept the GraphQL activity response
     page.on('response', (response) => {
@@ -61,32 +71,62 @@ export class KhanCrawler {
             }
           } catch {
             // parse error — skip this response
+          } finally {
+            firstActivityResolved = true;
           }
         })()
       );
     });
 
     try {
-      try {
-        await context.addCookies(
-          this.cookies as unknown as Parameters<typeof context.addCookies>[0]
-        );
-      } catch {
+      let addedCookies = 0;
+      for (const cookie of this.cookies) {
+        try {
+          await context.addCookies([cookie] as unknown as Parameters<typeof context.addCookies>[0]);
+          addedCookies += 1;
+        } catch (err) {
+          // Some exported cookies (for example __Host- prefixed ones with a
+          // domain) are rejected by Chromium. Skip the bad cookie instead of
+          // failing the whole session.
+          console.warn(
+            `Skipping invalid Khan Academy cookie ${String(cookie.name)}: ${
+              (err as Error).message.split('\n')[0]
+            }`
+          );
+        }
+      }
+      if (addedCookies === 0) {
         throw new Error('Khan Academy session cookies are invalid');
       }
 
-      await page.goto('https://www.khanacademy.org/profile/me/progress', { waitUntil: 'networkidle' });
+      await page.goto('https://www.khanacademy.org/profile/me/progress', {
+        waitUntil: 'domcontentloaded',
+        timeout: 45_000,
+      });
 
-      // Check if redirected to login
-      const isLogin =
-        page.url().includes('/login') ||
-        (await page.locator('input[name="username"]').isVisible().catch(() => false));
-      if (isLogin) {
-        throw new Error('Khan Academy session expired — re-login required');
+      // Wait for the activity response (or a login redirect). The bot
+      // challenge page usually resolves on its own within a few seconds.
+      const deadline = Date.now() + 30_000;
+      while (!firstActivityResolved && Date.now() < deadline) {
+        const isLogin =
+          page.url().includes('/login') ||
+          (await page.locator('input[name="username"]').isVisible().catch(() => false));
+        if (isLogin) {
+          throw new Error('Khan Academy session expired — re-login required');
+        }
+        await page.waitForTimeout(500);
+      }
+      if (!firstActivityResolved) {
+        const isLogin =
+          page.url().includes('/login') ||
+          (await page.locator('input[name="username"]').isVisible().catch(() => false));
+        if (isLogin) {
+          throw new Error('Khan Academy session expired — re-login required');
+        }
+        throw new Error('Khan Academy activity data did not load');
       }
 
-      // Wait for activity data to load (paginate a few times)
-      await page.waitForTimeout(1500);
+      // Paginate a few times to gather more of today's sessions.
       for (let i = 0; i < 3; i++) {
         const nextBtn = page.locator(
           '[data-testid="activity-log-content"] button[role="button"]:has-text("Next")'
@@ -94,7 +134,6 @@ export class KhanCrawler {
         if (await nextBtn.isVisible().catch(() => false)) {
           await nextBtn.click();
           await page.waitForTimeout(1500);
-          await page.waitForLoadState('networkidle');
         }
       }
       await page.waitForTimeout(500);
@@ -102,7 +141,7 @@ export class KhanCrawler {
 
       const cookies = await context.cookies();
       return {
-        sessions: sessions.filter((s) => s.kind === 'Exercise'),
+        sessions,
         cookies: cookies as unknown as Array<Record<string, unknown>>,
       };
     } finally {
@@ -117,15 +156,26 @@ export class KhanCrawler {
  * on title/subtitle. Course keys: khan_fractions, khan_mult_div, khan_word_problems.
  * Admin can adjust mappings in /admin/rules if Khan renames courses.
  */
-export function matchesCourse(session: { title: string; subtitle?: string }, courseKey: string): boolean {
+export function matchesCourse(
+  session: { title: string; subtitle?: string; kind?: string },
+  courseKey: string
+): boolean {
   const text = `${session.title} ${session.subtitle ?? ''}`.toLowerCase();
+  const kind = (session.kind ?? '').toLowerCase();
   switch (courseKey) {
     case 'khan_fractions':
+      if (kind && kind !== 'exercise') return false;
       return /fraction|decimal|percent/.test(text);
     case 'khan_mult_div':
+      if (kind && kind !== 'exercise') return false;
       return /multiplic|multipl|divid|divisio|division/.test(text);
     case 'khan_word_problems':
+      if (kind && kind !== 'exercise') return false;
       return /word problem|mixed|application/.test(text);
+    case 'khan_programming':
+      return kind === 'programming';
+    case 'khan_learning':
+      return kind === 'talkthrough' || kind === 'video' || kind === 'article';
     default:
       return false;
   }
@@ -148,9 +198,27 @@ export function selectNewKhanSessions(
   });
 }
 
+/** Display attributes for one course's newly synced sessions. */
+export function summarizeKhanCourse(
+  workTypeName: string,
+  newSessions: ExerciseSession[]
+): Record<string, string | number> {
+  const correctToday = newSessions.reduce(
+    (sum, s) => sum + (typeof s.correctCount === 'number' ? s.correctCount : 0),
+    0
+  );
+  return {
+    course: workTypeName,
+    'new activities': newSessions.length,
+    'correct today': correctToday,
+  };
+}
+
 export const khanAcademyAdapter: ProviderAdapter = {
   provider: 'khan_academy',
   label: 'Khan Academy',
+  identifierHint: 'Khan Academy profile URL or username',
+  requiresSecret: true,
   supportsWorkType: (automationKey) => automationKey.startsWith('khan_'),
   async checkAccount(context: AccountCheckContext): Promise<AccountCheckResult> {
     const khanWorkTypes = context.workTypes.filter((w) => w.automation_key.startsWith('khan_'));
@@ -186,6 +254,7 @@ export const khanAcademyAdapter: ProviderAdapter = {
     const sessions = [...uniqueSessions.values()];
 
     const items: AccountCheckResult['items'] = [];
+    let deliveredExercises = 0;
     for (const workType of khanWorkTypes) {
       const courseSessions = sessions.filter((s) => matchesCourse(s, workType.automation_key));
       const watermark = context.watermarks.get(workType.id) ?? null;
@@ -193,6 +262,7 @@ export const khanAcademyAdapter: ProviderAdapter = {
       if (!newSessions.length) continue;
 
       const newestMs = Math.max(...newSessions.map((s) => new Date(s.timestamp).getTime()));
+      deliveredExercises += newSessions.length;
       items.push({
         workTypeId: workType.id,
         units: newSessions.length,
@@ -203,6 +273,8 @@ export const khanAcademyAdapter: ProviderAdapter = {
             title: s.title,
             subtitle: s.subtitle,
             timestamp: s.timestamp,
+            kind: s.kind,
+            correctCount: s.correctCount,
           })),
         },
         nextWatermark: {
@@ -210,6 +282,7 @@ export const khanAcademyAdapter: ProviderAdapter = {
           lastCounter: 0,
           syncedDay: today,
         },
+        attributes: summarizeKhanCourse(workType.name, newSessions),
       });
     }
 
@@ -218,6 +291,17 @@ export const khanAcademyAdapter: ProviderAdapter = {
         ? JSON.stringify(crawl.cookies)
         : undefined;
 
-    return { items, refreshedSecret };
+    const totalSessionsToday = sessions.filter((s) => {
+      const ts = new Date(s.timestamp);
+      return !Number.isNaN(ts.getTime()) && localDateString(ts, context.timezone) === today;
+    }).length;
+    return {
+      items,
+      attributes: {
+        'activity sessions today': totalSessionsToday,
+        'new activities synced': deliveredExercises,
+      },
+      refreshedSecret,
+    };
   },
 };

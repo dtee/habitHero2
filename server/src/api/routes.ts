@@ -18,6 +18,7 @@ import {
   type UserAccountRow,
 } from '../services/userAccounts.js';
 import { runAutoCheck } from '../crawlers/runner.js';
+import { providerAdapters } from '../crawlers/registry.js';
 import { syncEnforcement, getSyncStatus } from '../enforcement/sync.js';
 import { syncDevicesToAdGuard, getDeviceSyncStatus } from '../enforcement/deviceSync.js';
 import { buildDesiredRules, rulesBlockClient } from '../enforcement/ruleBuilder.js';
@@ -69,6 +70,158 @@ function wrap(...fns: Handler[]) {
     step();
   };
   return chain;
+}
+
+// ---------- Linked-account helpers shared by self-service and admin routes ----------
+
+interface RouteResult {
+  status: number;
+  body: unknown;
+}
+
+const ACCOUNT_COLUMNS =
+  'id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at';
+
+async function createLinkedAccount(
+  actorId: string,
+  userId: string,
+  rawBody: unknown
+): Promise<RouteResult> {
+  const { provider: rawProvider, label: rawLabel, identifier: rawIdentifier, secret: rawSecret } =
+    (rawBody ?? {}) as Record<string, unknown>;
+  const provider = normalizeProvider(rawProvider);
+  if (!provider) {
+    return { status: 400, body: { error: 'provider must be a lowercase slug (a-z, 0-9, _, -)' } };
+  }
+  const identifier = normalizeIdentifier(provider, rawIdentifier);
+  if (!identifier) {
+    return { status: 400, body: { error: `identifier is invalid for provider ${provider}` } };
+  }
+  const label = normalizeLabel(rawLabel);
+  const secretResult = normalizeSecretForProvider(provider, rawSecret);
+  if (secretResult.error) return { status: 400, body: { error: secretResult.error } };
+  const user = await one<{ id: string }>(`SELECT id FROM users WHERE id = $1`, [userId]);
+  if (!user) return { status: 404, body: { error: 'user not found' } };
+  try {
+    const account = await one<UserAccountRow>(
+      `INSERT INTO user_accounts (user_id, provider, label, identifier, secret_encrypted, updated_at)
+       VALUES ($1, $2, $3, $4, $5, now())
+       RETURNING ${ACCOUNT_COLUMNS}`,
+      [userId, provider, label, identifier, secretResult.value ? encryptSecret(secretResult.value) : null]
+    );
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_CREATED', $2, $3)`,
+      [actorId, account!.id, JSON.stringify({ provider, identifier })]
+    );
+    return { status: 200, body: { ok: true, account: sanitizeAccount(account!) } };
+  } catch (err) {
+    if ((err as { code?: string }).code === '23505') {
+      return { status: 409, body: { error: 'this account is already linked to the user' } };
+    }
+    throw err;
+  }
+}
+
+async function updateLinkedAccount(
+  actorId: string,
+  userId: string,
+  accountId: string,
+  rawBody: unknown
+): Promise<RouteResult> {
+  const existing = await one<UserAccountRow>(
+    `SELECT ${ACCOUNT_COLUMNS} FROM user_accounts WHERE id = $1 AND user_id = $2`,
+    [accountId, userId]
+  );
+  if (!existing) return { status: 404, body: { error: 'account not found' } };
+
+  const body = (rawBody ?? {}) as Record<string, unknown>;
+  const provider = body.provider !== undefined ? normalizeProvider(body.provider) : existing.provider;
+  if (!provider) {
+    return { status: 400, body: { error: 'provider must be a lowercase slug (a-z, 0-9, _, -)' } };
+  }
+  const identifier =
+    body.identifier !== undefined
+      ? normalizeIdentifier(provider, body.identifier)
+      : normalizeIdentifier(provider, existing.identifier);
+  if (!identifier) {
+    return { status: 400, body: { error: `identifier is invalid for provider ${provider}` } };
+  }
+  const label = body.label !== undefined ? normalizeLabel(body.label) : existing.label;
+  const isActive = body.isActive !== undefined ? Boolean(body.isActive) : existing.is_active;
+
+  let secretEncrypted = existing.secret_encrypted;
+  if (body.clearSecret === true) {
+    secretEncrypted = null;
+  } else if (body.secret !== undefined && String(body.secret ?? '').trim() !== '') {
+    const secretResult = normalizeSecretForProvider(provider, body.secret);
+    if (secretResult.error) return { status: 400, body: { error: secretResult.error } };
+    secretEncrypted = secretResult.value ? encryptSecret(secretResult.value) : null;
+  }
+
+  try {
+    const updated = await one<UserAccountRow>(
+      `UPDATE user_accounts
+       SET provider = $1, label = $2, identifier = $3, secret_encrypted = $4,
+           is_active = $5, updated_at = now()
+       WHERE id = $6 AND user_id = $7
+       RETURNING ${ACCOUNT_COLUMNS}`,
+      [provider, label, identifier, secretEncrypted, isActive, accountId, userId]
+    );
+    if (!updated) return { status: 404, body: { error: 'account not found' } };
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_UPDATED', $2, $3)`,
+      [actorId, accountId, JSON.stringify({ provider, identifier, isActive })]
+    );
+    return { status: 200, body: { ok: true, account: sanitizeAccount(updated) } };
+  } catch (err) {
+    if ((err as { code?: string }).code === '23505') {
+      return { status: 409, body: { error: 'this account is already linked to the user' } };
+    }
+    throw err;
+  }
+}
+
+async function deleteLinkedAccount(
+  actorId: string,
+  userId: string,
+  accountId: string
+): Promise<RouteResult> {
+  const deleted = await one<{ id: string; provider: string; identifier: string }>(
+    `DELETE FROM user_accounts WHERE id = $1 AND user_id = $2
+     RETURNING id, provider, identifier`,
+    [accountId, userId]
+  );
+  if (!deleted) return { status: 404, body: { error: 'account not found' } };
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_DELETED', $2, $3)`,
+    [actorId, accountId, JSON.stringify({ provider: deleted.provider, identifier: deleted.identifier })]
+  );
+  return { status: 200, body: { ok: true } };
+}
+
+async function syncLinkedAccount(
+  actorId: string,
+  userId: string,
+  accountId: string
+): Promise<RouteResult> {
+  const account = await one<UserAccountRow>(
+    `SELECT ${ACCOUNT_COLUMNS} FROM user_accounts WHERE id = $1 AND user_id = $2`,
+    [accountId, userId]
+  );
+  if (!account) return { status: 404, body: { error: 'account not found' } };
+  if (!account.is_active) {
+    return { status: 409, body: { error: 'account is inactive — activate it before syncing' } };
+  }
+  const run = await runAutoCheck(userId, 'ACCOUNT_SYNC', undefined, { accountId });
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'ACCOUNT_SYNCED', $2, $3)`,
+    [
+      actorId,
+      accountId,
+      JSON.stringify({ provider: account.provider, status: run.status, credits: run.creditsAwarded }),
+    ]
+  );
+  return { status: 200, body: run };
 }
 
 // ---------- Kid: dashboard / earn-today strip ----------
@@ -166,6 +319,56 @@ router.post('/api/automation/run', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
   const run = await runAutoCheck(user.id, 'KID_BUTTON');
   res.json(run);
+}));
+
+// ---------- Linked accounts: provider metadata + self-service ----------
+// Available to every signed-in user (admin and standard user alike). Each
+// standard user only ever sees and edits their own rows.
+router.get('/api/providers', wrap(requireAuth, async (_req, res) => {
+  res.json({
+    providers: providerAdapters.map((a) => ({
+      id: a.provider,
+      label: a.label,
+      identifierHint: a.identifierHint ?? 'Profile URL or username',
+      requiresSecret: Boolean(a.requiresSecret),
+    })),
+  });
+}));
+
+router.get('/api/accounts', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const rows = await many<UserAccountRow>(
+    `SELECT ${ACCOUNT_COLUMNS} FROM user_accounts WHERE user_id = $1 ORDER BY provider, created_at`,
+    [user.id]
+  );
+  res.json({ accounts: rows.map(sanitizeAccount) });
+}));
+
+router.post('/api/accounts', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const result = await createLinkedAccount(user.id, user.id, req.body);
+  res.status(result.status).json(result.body);
+}));
+
+router.patch('/api/accounts/:accountId', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const { accountId } = req.params as { accountId: string };
+  const result = await updateLinkedAccount(user.id, user.id, accountId, req.body);
+  res.status(result.status).json(result.body);
+}));
+
+router.delete('/api/accounts/:accountId', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const { accountId } = req.params as { accountId: string };
+  const result = await deleteLinkedAccount(user.id, user.id, accountId);
+  res.status(result.status).json(result.body);
+}));
+
+router.post('/api/accounts/:accountId/sync', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const { accountId } = req.params as { accountId: string };
+  const result = await syncLinkedAccount(user.id, user.id, accountId);
+  res.status(result.status).json(result.body);
 }));
 
 // ---------- Kid: history ----------
@@ -833,110 +1036,29 @@ router.get('/api/admin/users', wrap(requireAdmin, async (_req, res) => {
 router.post('/api/admin/users/:id/accounts', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { id } = req.params as { id: string };
-  const { provider: rawProvider, label: rawLabel, identifier: rawIdentifier, secret: rawSecret } = req.body ?? {};
-  const provider = normalizeProvider(rawProvider);
-  if (!provider) return res.status(400).json({ error: 'provider must be a lowercase slug (a-z, 0-9, _, -)' });
-  const identifier = normalizeIdentifier(provider, rawIdentifier);
-  if (!identifier) {
-    return res.status(400).json({ error: `identifier is invalid for provider ${provider}` });
-  }
-  const label = normalizeLabel(rawLabel);
-  const secretResult = normalizeSecretForProvider(provider, rawSecret);
-  if (secretResult.error) return res.status(400).json({ error: secretResult.error });
-  const user = await one<{ id: string }>(`SELECT id FROM users WHERE id = $1`, [id]);
-  if (!user) return res.status(404).json({ error: 'user not found' });
-  try {
-    const account = await one<UserAccountRow>(
-      `INSERT INTO user_accounts (user_id, provider, label, identifier, secret_encrypted, updated_at)
-       VALUES ($1, $2, $3, $4, $5, now())
-       RETURNING id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at`,
-      [id, provider, label, identifier, secretResult.value ? encryptSecret(secretResult.value) : null]
-    );
-    await query(
-      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_CREATED', $2, $3)`,
-      [admin.id, account!.id, JSON.stringify({ provider, identifier })]
-    );
-    res.json({ ok: true, account: sanitizeAccount(account!) });
-  } catch (err) {
-    if ((err as { code?: string }).code === '23505') {
-      return res.status(409).json({ error: 'this account is already linked to the user' });
-    }
-    throw err;
-  }
+  const result = await createLinkedAccount(admin.id, id, req.body);
+  res.status(result.status).json(result.body);
 }));
 
 router.patch('/api/admin/users/:id/accounts/:accountId', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { id, accountId } = req.params as { id: string; accountId: string };
-  const existing = await one<UserAccountRow>(
-    `SELECT id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at
-     FROM user_accounts WHERE id = $1 AND user_id = $2`,
-    [accountId, id]
-  );
-  if (!existing) return res.status(404).json({ error: 'account not found' });
-
-  const body = (req.body ?? {}) as Record<string, unknown>;
-  const provider =
-    body.provider !== undefined ? normalizeProvider(body.provider) : existing.provider;
-  if (!provider) return res.status(400).json({ error: 'provider must be a lowercase slug (a-z, 0-9, _, -)' });
-
-  const identifier =
-    body.identifier !== undefined
-      ? normalizeIdentifier(provider, body.identifier)
-      : normalizeIdentifier(provider, existing.identifier);
-  if (!identifier) {
-    return res.status(400).json({ error: `identifier is invalid for provider ${provider}` });
-  }
-
-  const label = body.label !== undefined ? normalizeLabel(body.label) : existing.label;
-  const isActive = body.isActive !== undefined ? Boolean(body.isActive) : existing.is_active;
-
-  let secretEncrypted = existing.secret_encrypted;
-  if (body.clearSecret === true) {
-    secretEncrypted = null;
-  } else if (body.secret !== undefined && String(body.secret ?? '').trim() !== '') {
-    const secretResult = normalizeSecretForProvider(provider, body.secret);
-    if (secretResult.error) return res.status(400).json({ error: secretResult.error });
-    secretEncrypted = secretResult.value ? encryptSecret(secretResult.value) : null;
-  }
-
-  try {
-    const updated = await one<UserAccountRow>(
-      `UPDATE user_accounts
-       SET provider = $1, label = $2, identifier = $3, secret_encrypted = $4,
-           is_active = $5, updated_at = now()
-       WHERE id = $6 AND user_id = $7
-       RETURNING id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at`,
-      [provider, label, identifier, secretEncrypted, isActive, accountId, id]
-    );
-    if (!updated) return res.status(404).json({ error: 'account not found' });
-    await query(
-      `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_UPDATED', $2, $3)`,
-      [admin.id, accountId, JSON.stringify({ provider, identifier, isActive })]
-    );
-    res.json({ ok: true, account: sanitizeAccount(updated) });
-  } catch (err) {
-    if ((err as { code?: string }).code === '23505') {
-      return res.status(409).json({ error: 'this account is already linked to the user' });
-    }
-    throw err;
-  }
+  const result = await updateLinkedAccount(admin.id, id, accountId, req.body);
+  res.status(result.status).json(result.body);
 }));
 
 router.delete('/api/admin/users/:id/accounts/:accountId', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { id, accountId } = req.params as { id: string; accountId: string };
-  const deleted = await one<{ id: string; provider: string; identifier: string }>(
-    `DELETE FROM user_accounts WHERE id = $1 AND user_id = $2
-     RETURNING id, provider, identifier`,
-    [accountId, id]
-  );
-  if (!deleted) return res.status(404).json({ error: 'account not found' });
-  await query(
-    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'USER_ACCOUNT_DELETED', $2, $3)`,
-    [admin.id, accountId, JSON.stringify({ provider: deleted.provider, identifier: deleted.identifier })]
-  );
-  res.json({ ok: true });
+  const result = await deleteLinkedAccount(admin.id, id, accountId);
+  res.status(result.status).json(result.body);
+}));
+
+router.post('/api/admin/users/:id/accounts/:accountId/sync', wrap(requireAdmin, async (req, res) => {
+  const admin = (req.session as any).user;
+  const { id, accountId } = req.params as { id: string; accountId: string };
+  const result = await syncLinkedAccount(admin.id, id, accountId);
+  res.status(result.status).json(result.body);
 }));
 
 // ---------- Admin: automation logs ----------

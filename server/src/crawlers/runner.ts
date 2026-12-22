@@ -24,6 +24,8 @@ import type {
 } from './types.js';
 import { providerAdapters } from './registry.js';
 
+export type RunTrigger = 'KID_BUTTON' | 'SCHEDULE' | 'ACCOUNT_SYNC';
+
 export interface RunnerAccountRow {
   id: string;
   user_id: string;
@@ -41,6 +43,15 @@ export interface AccountSummary {
   status: 'ok' | 'error' | 'skipped';
   credits: number;
   units: number;
+  /** Site attributes collected for the account today (time, lessons, games...). */
+  attributes?: Record<string, string | number>;
+  /** Per-work-type detail for work awarded in this run. */
+  work?: Array<{
+    name: string;
+    units: number;
+    credits: number;
+    attributes: Record<string, string | number>;
+  }>;
   error?: string;
   note?: string;
 }
@@ -69,7 +80,7 @@ export interface RunnerDeps {
     evidence: Record<string, unknown>;
   }): Promise<void>;
   computeCredits(workTypeId: string, userId: string, units: number): Promise<{ credits: number; capped: boolean }>;
-  createRun(userId: string, trigger: 'KID_BUTTON' | 'SCHEDULE'): Promise<string>;
+  createRun(userId: string, trigger: RunTrigger): Promise<string>;
   finishRun(
     runId: string,
     status: RunResult['status'],
@@ -83,18 +94,57 @@ export interface RunnerDeps {
   getTimezone(): Promise<string>;
 }
 
+export interface RunOptions {
+  /** When set, only this account (owned by userId) is checked. */
+  accountId?: string;
+}
+
+/**
+ * In-process per-account mutex: concurrent runs for the same account (for
+ * example a manual Sync and the scheduled job) serialize so they cannot both
+ * read the same watermark and award the same delta twice.
+ */
+const accountLocks = new Map<string, Promise<unknown>>();
+
+async function withAccountLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = accountLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  accountLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (accountLocks.get(key) === tail) accountLocks.delete(key);
+  }
+}
+
 export async function runAutoCheck(
   userId: string,
-  trigger: 'KID_BUTTON' | 'SCHEDULE',
-  deps: RunnerDeps = defaultRunnerDeps
+  trigger: RunTrigger,
+  deps: RunnerDeps = defaultRunnerDeps,
+  options: RunOptions = {}
 ): Promise<RunResult> {
   const runId = await deps.createRun(userId, trigger);
   const timezone = await deps.getTimezone();
   const workTypes = (await deps.getWorkTypes()).filter((w) => w.automation_key);
-  const accounts = await deps.getAccounts(userId);
+  const allAccounts = await deps.getAccounts(userId);
+  const accounts = options.accountId
+    ? allAccounts.filter((a) => a.id === options.accountId)
+    : allAccounts;
 
   const summaries: AccountSummary[] = [];
   let totalCredits = 0;
+
+  if (options.accountId && accounts.length === 0) {
+    const runError = 'Account not found or inactive for this user';
+    await deps.finishRun(runId, 'FAILED', { accounts: [] }, 0, runError);
+    return { runId, status: 'FAILED', creditsAwarded: 0, accounts: [], error: runError };
+  }
 
   // Providers that have active automated work types but no linked account.
   const neededProviders = new Map<string, { adapter: ProviderAdapter; workTypes: WorkTypeConfig[] }>();
@@ -137,99 +187,114 @@ export async function runAutoCheck(
       continue;
     }
 
-    try {
-      const secret = account.secret_encrypted ? deps.decrypt(account.secret_encrypted) : null;
-      const watermarks = new Map<string, WatermarkState | null>();
-      for (const wt of matchingWorkTypes) {
-        watermarks.set(wt.id, await deps.getWatermark(wt.id, account.id));
-      }
+    const summary = await withAccountLock(account.id, async (): Promise<AccountSummary> => {
+      try {
+        const secret = account.secret_encrypted ? deps.decrypt(account.secret_encrypted) : null;
+        const watermarks = new Map<string, WatermarkState | null>();
+        for (const wt of matchingWorkTypes) {
+          watermarks.set(wt.id, await deps.getWatermark(wt.id, account.id));
+        }
 
-      const context: AccountCheckContext = {
-        account: {
-          id: account.id,
-          userId: account.user_id,
+        const context: AccountCheckContext = {
+          account: {
+            id: account.id,
+            userId: account.user_id,
+            provider: account.provider,
+            label: account.label,
+            identifier: account.identifier,
+            secret,
+          },
+          workTypes: matchingWorkTypes,
+          timezone,
+          watermarks,
+        };
+
+        const result = await adapter.checkAccount(context);
+        let accountCredits = 0;
+        let accountUnits = 0;
+        const work: NonNullable<AccountSummary['work']> = [];
+
+        for (const item of result.items) {
+          if (item.units <= 0) continue;
+          const wt = matchingWorkTypes.find((w) => w.id === item.workTypeId);
+          if (!wt) continue;
+
+          const computed = await deps.computeCredits(wt.id, userId, item.units);
+          await deps.insertSubmission({
+            workTypeId: wt.id,
+            userId,
+            accountId: account.id,
+            units: item.units,
+            credits: computed.credits,
+            autoApprove: wt.auto_approve,
+            evidence: {
+              provider: account.provider,
+              accountId: account.id,
+              accountLabel: account.label,
+              accountIdentifier: account.identifier,
+              ...item.evidence,
+            },
+          });
+          await deps.upsertWatermark(wt.id, account.id, item.nextWatermark);
+
+          accountCredits += computed.credits;
+          accountUnits += item.units;
+          work.push({
+            name: wt.name,
+            units: item.units,
+            credits: computed.credits,
+            attributes: item.attributes ?? {},
+          });
+        }
+
+        if (result.refreshedSecret) {
+          await deps.updateAccountSecret(account.id, deps.encrypt(result.refreshedSecret));
+        }
+
+        return {
+          accountId: account.id,
           provider: account.provider,
           label: account.label,
           identifier: account.identifier,
-          secret,
-        },
-        workTypes: matchingWorkTypes,
-        timezone,
-        watermarks,
-      };
-
-      const result = await adapter.checkAccount(context);
-      let accountCredits = 0;
-      let accountUnits = 0;
-
-      for (const item of result.items) {
-        if (item.units <= 0) continue;
-        const wt = matchingWorkTypes.find((w) => w.id === item.workTypeId);
-        if (!wt) continue;
-
-        const computed = await deps.computeCredits(wt.id, userId, item.units);
-        await deps.insertSubmission({
-          workTypeId: wt.id,
-          userId,
+          status: 'ok',
+          credits: accountCredits,
+          units: accountUnits,
+          ...(result.attributes ? { attributes: result.attributes } : {}),
+          ...(work.length ? { work } : {}),
+        };
+      } catch (err) {
+        return {
           accountId: account.id,
-          units: item.units,
-          credits: computed.credits,
-          autoApprove: wt.auto_approve,
-          evidence: {
-            provider: account.provider,
-            accountId: account.id,
-            accountLabel: account.label,
-            accountIdentifier: account.identifier,
-            ...item.evidence,
-          },
-        });
-        await deps.upsertWatermark(wt.id, account.id, item.nextWatermark);
-
-        accountCredits += computed.credits;
-        accountUnits += item.units;
-        totalCredits += computed.credits;
+          provider: account.provider,
+          label: account.label,
+          identifier: account.identifier,
+          status: 'error',
+          credits: 0,
+          units: 0,
+          error: (err as Error)?.message || 'Account check failed',
+        };
       }
+    });
 
-      if (result.refreshedSecret) {
-        await deps.updateAccountSecret(account.id, deps.encrypt(result.refreshedSecret));
-      }
-
-      summaries.push({
-        accountId: account.id,
-        provider: account.provider,
-        label: account.label,
-        identifier: account.identifier,
-        status: 'ok',
-        credits: accountCredits,
-        units: accountUnits,
-      });
-    } catch (err) {
-      summaries.push({
-        accountId: account.id,
-        provider: account.provider,
-        label: account.label,
-        identifier: account.identifier,
-        status: 'error',
-        credits: 0,
-        units: 0,
-        error: (err as Error)?.message || 'Account check failed',
-      });
-    }
+    totalCredits += summary.credits;
+    summaries.push(summary);
   }
 
   // Report providers that have configured work types but no linked account.
-  for (const [provider, entry] of neededProviders) {
-    if (accounts.some((a) => a.provider === provider)) continue;
-    summaries.push({
-      accountId: null,
-      provider,
-      label: entry.adapter.label,
-      identifier: null,
-      status: 'skipped',
-      credits: 0,
-      units: 0,
-      note: `No ${entry.adapter.label} account linked for this user`,
-    });
+  if (!options.accountId) {
+    for (const [provider, entry] of neededProviders) {
+      if (accounts.some((a) => a.provider === provider)) continue;
+      summaries.push({
+        accountId: null,
+        provider,
+        label: entry.adapter.label,
+        identifier: null,
+        status: 'skipped',
+        credits: 0,
+        units: 0,
+        note: `No ${entry.adapter.label} account linked for this user`,
+      });
+    }
   }
 
   const attempted = summaries.filter((s) => s.status !== 'skipped');
@@ -341,7 +406,7 @@ export const defaultRunnerDeps: RunnerDeps = {
   },
   insertSubmission: defaultInsertSubmission,
   computeCredits,
-  async createRun(userId: string, trigger: 'KID_BUTTON' | 'SCHEDULE'): Promise<string> {
+  async createRun(userId: string, trigger: RunTrigger): Promise<string> {
     const res = await query<{ id: string }>(
       `INSERT INTO automation_runs (trigger, status, user_id) VALUES ($1, 'RUNNING', $2) RETURNING id`,
       [trigger, userId]

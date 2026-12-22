@@ -12,6 +12,7 @@ import authRoutes from './auth/routes.js';
 import routes from './api/routes.js';
 import { requireAdmin, requirePageAuth, SESSION_MAX_AGE_MS, isSecureCookie } from './services/auth.js';
 import { startScheduler } from './enforcement/scheduler.js';
+import { startAccountSyncScheduler } from './crawlers/scheduler.js';
 import { bootSync } from './enforcement/sync.js';
 import { closePool } from './db/pool.js';
 
@@ -117,6 +118,9 @@ async function main() {
     console.log(`Habit Hero server listening on ${HOST}:${PORT}`);
   });
   startScheduler();
+  startAccountSyncScheduler().catch((err) => {
+    console.error(`Account sync scheduler failed to start: ${(err as Error).message}`);
+  });
 
   // Best-effort initial sync; scheduler will retry if it fails.
   bootSync().catch((err) => {

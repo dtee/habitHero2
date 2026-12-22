@@ -14,6 +14,7 @@ import AdminRules from './pages/AdminRules';
 import AdminAutomation from './pages/AdminAutomation';
 import AdminSettings from './pages/AdminSettings';
 import AdminUsers from './pages/AdminUsers';
+import MyAccounts from './pages/MyAccounts';
 import AdminLayout from './components/AdminLayout';
 
 const root = ReactDOM.createRoot(document.getElementById('root')!);
@@ -25,6 +26,7 @@ root.render(
         <Route path="/earn" element={<KidEarn />} />
         <Route path="/store" element={<KidStore />} />
         <Route path="/history" element={<KidHistory />} />
+        <Route path="/accounts" element={<MyAccounts />} />
         <Route path="/admin" element={<AdminLayout><AdminOverview /></AdminLayout>} />
         <Route path="/admin/calendar" element={<AdminLayout><AdminCalendar /></AdminLayout>} />
         <Route path="/admin/devices" element={<AdminLayout><AdminDevices /></AdminLayout>} />

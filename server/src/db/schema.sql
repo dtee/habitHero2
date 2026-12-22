@@ -235,7 +235,7 @@ CREATE TABLE provider_watermarks (
 CREATE TABLE automation_runs (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id         UUID REFERENCES users(id) ON DELETE SET NULL,
-    trigger         TEXT NOT NULL CHECK (trigger IN ('KID_BUTTON','SCHEDULE')),
+    trigger         TEXT NOT NULL CHECK (trigger IN ('KID_BUTTON','SCHEDULE','ACCOUNT_SYNC')), -- see migration 005
     started_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at     TIMESTAMPTZ,
     status          TEXT NOT NULL DEFAULT 'RUNNING'
