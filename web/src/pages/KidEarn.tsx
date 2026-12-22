@@ -1,179 +1,302 @@
 import React, { useEffect, useState } from 'react';
-import { getMe, submitWork, runAutoCheck } from '../api';
+import { Link } from 'react-router-dom';
+import { getMe, runAutoCheck, cancelSubmission } from '../api';
+import LogWorkSheet, { type LogWorkInitial } from '../components/LogWorkSheet';
+import WorkLineItem, { type UnifiedWorkItem } from '../components/WorkLineItem';
 
-interface AutoLine {
-  text: string;
-  tone: 'good' | 'bad' | 'muted';
-  sub?: string[];
+interface RunSummary {
+  status: string;
+  creditsAwarded: number;
+  newItems: number;
+  creditedItems: number;
+  reviewItems: number;
+  zeroCreditItems: number;
+  accounts: any[];
+  error?: string;
 }
 
-function formatAttributes(attrs: unknown): string {
-  if (!attrs || typeof attrs !== 'object') return '';
-  return Object.entries(attrs as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined && v !== null && v !== '' && v !== 'unknown')
-    .map(([k, v]) => `${k}: ${String(v)}`)
-    .join(' · ');
+function formatWhen(iso: string | null, timezone?: string): string {
+  if (!iso) return 'Not synced yet';
+  try {
+    return new Date(iso).toLocaleString(undefined, {
+      timeZone: timezone,
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(iso).toLocaleString();
+  }
 }
 
 export default function KidEarn() {
   const [data, setData] = useState<any>(null);
-  const [selectedWork, setSelectedWork] = useState('');
-  const [units, setUnits] = useState('');
-  const [note, setNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheetMode, setSheetMode] = useState<'create' | 'edit'>('create');
+  const [sheetInitial, setSheetInitial] = useState<LogWorkInitial | undefined>(undefined);
   const [autoChecking, setAutoChecking] = useState(false);
-  const [autoLines, setAutoLines] = useState<AutoLine[]>([]);
+  const [autoRun, setAutoRun] = useState<RunSummary | null>(null);
   const [message, setMessage] = useState('');
 
+  const refresh = async () => {
+    try {
+      setData(await getMe());
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
   useEffect(() => {
-    getMe().then(setData).catch(console.error);
+    refresh();
   }, []);
 
+  const linkedSources: Array<{ provider: string; label: string; lastSyncedAt: string | null }> =
+    Array.isArray(data?.linkedSources) ? data.linkedSources : [];
+  const hasLinkedAccounts = linkedSources.length > 0;
+
+  const openCreate = () => {
+    setSheetMode('create');
+    setSheetInitial(undefined);
+    setSheetOpen(true);
+  };
+  const openEdit = (item: UnifiedWorkItem) => {
+    setSheetMode('edit');
+    setSheetInitial({
+      id: item.id,
+      workTypeId: item.workTypeId,
+      units: item.quantity,
+      note: item.userNote ?? '',
+      workDate: item.workDate,
+    });
+    setSheetOpen(true);
+  };
+  const openResubmit = (item: UnifiedWorkItem) => {
+    setSheetMode('create');
+    setSheetInitial({
+      workTypeId: item.workTypeId,
+      units: item.quantity,
+      note: item.userNote ?? '',
+      workDate: item.workDate,
+    });
+    setSheetOpen(true);
+  };
+  const handleCancel = async (item: UnifiedWorkItem) => {
+    if (!window.confirm(`Cancel this ${item.workTypeName} entry? It will leave the queue and release its daily units.`)) {
+      return;
+    }
+    try {
+      await cancelSubmission(item.id);
+      setMessage('Pending item cancelled.');
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message);
+      await refresh();
+    }
+  };
+
   const handleAutoCheck = async () => {
+    if (!hasLinkedAccounts || autoChecking) return;
     setAutoChecking(true);
-    setAutoLines([]);
+    setAutoRun(null);
     try {
       const res = await runAutoCheck();
-      const accounts = Array.isArray(res.accounts) ? res.accounts : [];
-      if (!accounts.length) {
-        setAutoLines([
-          {
-            text: res.error || 'No linked accounts yet — ask a parent to add one.',
-            tone: 'muted',
-          },
-        ]);
-      } else {
-        setAutoLines(
-          accounts.map((a: any): AutoLine => {
-            const who = `${a.provider}${a.label ? ` (${a.label})` : ''}`;
-            if (a.status === 'ok') {
-              const attrs = formatAttributes(a.attributes);
-              const work: Array<{ name: string; credits: number; attributes: unknown }> = Array.isArray(
-                a.work
-              )
-                ? a.work
-                : [];
-              const sub = work.map((w) => {
-                const wAttrs = formatAttributes(w.attributes);
-                return `${w.name}: ${wAttrs ? `${wAttrs} → ` : ''}+${w.credits} cr`;
-              });
-              return {
-                text:
-                  a.credits > 0
-                    ? `+${a.credits} credits (${who})${attrs ? ` · ${attrs}` : ''}`
-                    : `No new work detected (${who})${attrs ? ` · ${attrs}` : ''}`,
-                tone: a.credits > 0 ? 'good' : 'muted',
-                sub,
-              };
-            }
-            if (a.status === 'error') {
-              return { text: `${who}: ${a.error ?? 'check failed'}`, tone: 'bad' };
-            }
-            return { text: `${who}: ${a.note ?? 'skipped'}`, tone: 'muted' };
-          })
-        );
-      }
-      setData(await getMe());
+      setAutoRun({
+        status: res.status,
+        creditsAwarded: Number(res.creditsAwarded ?? 0),
+        newItems: Number(res.newItems ?? 0),
+        creditedItems: Number(res.creditedItems ?? 0),
+        reviewItems: Number(res.reviewItems ?? 0),
+        zeroCreditItems: Number(res.zeroCreditItems ?? 0),
+        accounts: Array.isArray(res.accounts) ? res.accounts : [],
+        error: res.error,
+      });
+      await refresh();
     } catch (err: any) {
-      setAutoLines([{ text: `Couldn't check automatically — ${err.message}`, tone: 'bad' }]);
+      setAutoRun({
+        status: 'FAILED',
+        creditsAwarded: 0,
+        newItems: 0,
+        creditedItems: 0,
+        reviewItems: 0,
+        zeroCreditItems: 0,
+        accounts: [],
+        error: err.message || 'Check failed',
+      });
     } finally {
       setAutoChecking(false);
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    try {
-      const res = await submitWork(selectedWork, Number(units), note || undefined);
-      setMessage(`Submitted! ${res.credits} credits pending approval${res.capped ? ' (capped)' : ''}`);
-      setData(await getMe());
-      setSelectedWork('');
-      setUnits('');
-      setNote('');
-    } catch (err: any) {
-      setMessage(`Error: ${err.message}`);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   if (!data) return <div className="p-4">Loading...</div>;
 
-  const workTypes = data.earnToday.map((item: any) => ({
-    name: item.name,
-    unitLabel: item.unitLabel,
-    creditPerUnit: item.creditPerUnit,
-    cap: item.cap,
-    usedToday: item.usedToday,
-    remainingCredits: item.remainingCredits,
-  }));
-
-  // Sort by credits per unit (best value first)
+  const workTypes = (data.earnToday ?? []) as any[];
   const sorted = [...workTypes].sort((a, b) => b.creditPerUnit - a.creditPerUnit);
+  const todayItems: UnifiedWorkItem[] = Array.isArray(data.todayItems) ? data.todayItems : [];
+
+  const errorAccounts = (autoRun?.accounts ?? []).filter((a) => a.status === 'error');
+  const okAccounts = (autoRun?.accounts ?? []).filter((a) => a.status === 'ok');
+  const totalFailure = autoRun?.status === 'FAILED' && okAccounts.length === 0;
 
   return (
     <div className="max-w-2xl mx-auto p-4 space-y-4">
-      <h1 className="text-2xl font-bold">Earn Credits</h1>
+      <div className="flex items-center justify-between gap-2">
+        <h1 className="text-2xl font-bold">Credits → Earn</h1>
+        <Link to="/calendar" className="text-sm text-blue-600">Calendar</Link>
+      </div>
 
-      {/* Auto-Check */}
-      <div className="card">
-        <button
-          onClick={handleAutoCheck}
-          disabled={autoChecking}
-          className="btn btn-primary w-full"
-        >
-          {autoChecking ? 'Checking your linked accounts…' : '⚡ Check My Work (Auto)'}
+      {/* Log work + Check my work */}
+      <div className="card space-y-3">
+        <button onClick={openCreate} className="btn btn-success w-full">
+          Log work
         </button>
-        {autoLines.length > 0 && (
-          <div className="mt-2 space-y-1">
-            {autoLines.map((line, idx) => (
-              <div key={idx}>
-                <p
-                  className={`text-sm font-medium ${
-                    line.tone === 'good'
-                      ? 'text-green-600'
-                      : line.tone === 'bad'
-                        ? 'text-red-600'
-                        : 'text-gray-500'
-                  }`}
-                >
-                  {line.text}
+
+        <div>
+          <button
+            onClick={handleAutoCheck}
+            disabled={autoChecking || !hasLinkedAccounts}
+            className="btn btn-primary w-full"
+          >
+            {autoChecking ? 'Checking linked accounts…' : '⚡ Check my work'}
+          </button>
+          {!hasLinkedAccounts && (
+            <p className="text-sm text-gray-600 mt-2">
+              No linked accounts yet.{' '}
+              <Link to="/accounts" className="text-blue-600 underline">
+                Add one in Accounts
+              </Link>{' '}
+              before checking automatically.
+            </p>
+          )}
+          {linkedSources.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {linkedSources.map((src) => (
+                <li key={src.provider} className="text-xs text-gray-500">
+                  {src.label}: Last synced {formatWhen(src.lastSyncedAt, data.timezone)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {/* Check my work result summary */}
+        {autoRun && (
+          <div
+            className={`rounded-lg p-3 text-sm ${
+              totalFailure ? 'bg-red-50 border border-red-200' : 'bg-blue-50 border border-blue-100'
+            }`}
+          >
+            {autoChecking ? null : totalFailure ? (
+              <div className="space-y-2">
+                <p className="font-medium text-red-700">
+                  Couldn't check automatically right now{autoRun.error ? ` — ${autoRun.error}` : ''}
                 </p>
-                {line.sub && line.sub.length > 0 && (
-                  <div className="pl-3 mt-0.5 space-y-0.5">
-                    {line.sub.map((s, i) => (
-                      <p key={i} className="text-xs text-gray-500">
-                        {s}
-                      </p>
-                    ))}
-                  </div>
-                )}
+                <div className="flex flex-wrap gap-2">
+                  <button onClick={handleAutoCheck} className="btn btn-secondary text-xs py-1">
+                    Retry
+                  </button>
+                  <button onClick={openCreate} className="btn btn-secondary text-xs py-1">
+                    Log work instead
+                  </button>
+                </div>
               </div>
+            ) : (
+              <div className="space-y-1">
+                {autoRun.creditedItems > 0 && (
+                  <p className="font-medium text-green-700">
+                    {autoRun.creditedItems} new item{autoRun.creditedItems === 1 ? '' : 's'} credited · +
+                    {autoRun.creditsAwarded} credits
+                  </p>
+                )}
+                {autoRun.reviewItems > 0 && (
+                  <p className="font-medium text-yellow-700">
+                    {autoRun.reviewItems} new item{autoRun.reviewItems === 1 ? '' : 's'} sent for parent review
+                  </p>
+                )}
+                {autoRun.zeroCreditItems > 0 && (
+                  <p className="font-medium text-gray-700">
+                    {autoRun.zeroCreditItems} new item{autoRun.zeroCreditItems === 1 ? '' : 's'} recorded · 0 credits added
+                    {autoRun.accounts.some((a) =>
+                      (a.work ?? []).some((w: any) => w.zeroCreditReason)
+                    )
+                      ? ' (daily limit reached)'
+                      : ''}
+                  </p>
+                )}
+                {autoRun.newItems === 0 &&
+                  (errorAccounts.length === 0 ? (
+                    <p className="text-gray-600">No new activity found.</p>
+                  ) : (
+                    <p className="text-gray-600">No new activity found on the successful sources.</p>
+                  ))}
+              </div>
+            )}
+
+            {errorAccounts.length > 0 && (
+              <ul className="mt-2 space-y-1">
+                {errorAccounts.map((a, i) => (
+                  <li key={i} className="text-xs text-red-700">
+                    {a.provider}
+                    {a.label ? ` (${a.label})` : ''}: {a.error ?? 'check failed'}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {autoRun.status === 'PARTIAL' && errorAccounts.length > 0 && (
+              <p className="text-xs text-gray-600 mt-1">
+                Successful sources above were saved. You can retry the failed ones.
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Today's work */}
+      <div className="card">
+        <h2 className="text-lg font-bold mb-2">Today's work</h2>
+        {todayItems.length === 0 ? (
+          <p className="text-sm text-gray-500">Nothing logged today yet.</p>
+        ) : (
+          <div className="space-y-2">
+            {todayItems.map((item) => (
+              <WorkLineItem
+                key={item.id}
+                item={item}
+                timezone={data.timezone}
+                onEdit={openEdit}
+                onCancel={handleCancel}
+                onResubmit={openResubmit}
+              />
             ))}
           </div>
         )}
       </div>
+
+      {message && (
+        <div className="card"><p className="text-sm font-medium">{message}</p></div>
+      )}
 
       {/* Catalog */}
       <div className="card">
         <h2 className="text-lg font-bold mb-2">Work Catalog</h2>
         <div className="space-y-2">
           {sorted.map((item, idx) => (
-            <div key={item.name} className="bg-gray-50 rounded-lg p-3">
-              <div className="flex justify-between">
-                <div>
+            <div key={item.id} className="bg-gray-50 rounded-lg p-3">
+              <div className="flex justify-between gap-2">
+                <div className="min-w-0">
                   <p className="font-medium">
                     {item.name}
                     {idx === 0 && <span className="ml-2 text-xs bg-yellow-100 text-yellow-800 px-2 py-0.5 rounded">Top Earner</span>}
                   </p>
                   <p className="text-xs text-gray-500">
                     {item.creditPerUnit} credit{item.creditPerUnit !== 1 ? 's' : ''} per {item.unitLabel}
-                    {item.cap !== null && ` · ${item.usedToday}/${item.cap} used today`}
+                    {item.capMode === 'hard_cap' && item.cap !== null && ` · ${item.usedToday}/${item.cap} used today`}
+                    {item.capMode === 'soft_review' && ` · parent review after ${item.reviewAfter ?? item.cap} today`}
+                    {item.capMode === 'uncapped' && ' · No daily limit'}
                   </p>
                 </div>
-                {item.remainingCredits !== null && item.remainingCredits > 0 && (
-                  <span className="text-sm text-green-600 font-medium">+{item.remainingCredits}</span>
+                {item.capMode === 'hard_cap' && item.remainingCredits !== null && item.remainingCredits > 0 && (
+                  <span className="text-sm text-green-600 font-medium shrink-0">+{item.remainingCredits}</span>
                 )}
               </div>
             </div>
@@ -181,45 +304,17 @@ export default function KidEarn() {
         </div>
       </div>
 
-      {/* Manual Submission */}
-      <div className="card">
-        <h2 className="text-lg font-bold mb-2">Submit Work Manually</h2>
-        <form onSubmit={handleSubmit} className="space-y-3">
-          <select
-            value={selectedWork}
-            onChange={(e) => setSelectedWork(e.target.value)}
-            className="w-full border rounded-lg px-3 py-2"
-            required
-          >
-            <option value="">Select work type...</option>
-            {workTypes.map((item: any) => (
-              <option key={item.name} value={item.name}>
-                {item.name} ({item.creditPerUnit} cr/{item.unitLabel})
-              </option>
-            ))}
-          </select>
-          <input
-            type="number"
-            value={units}
-            onChange={(e) => setUnits(e.target.value)}
-            placeholder="Units completed (e.g. 15 minutes, 3 lessons)"
-            className="w-full border rounded-lg px-3 py-2"
-            required
-            min="1"
-          />
-          <input
-            type="text"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder="Optional note (e.g. Finished 2 lessons on fractions)"
-            className="w-full border rounded-lg px-3 py-2"
-          />
-          <button type="submit" disabled={submitting || !selectedWork} className="btn btn-primary w-full">
-            {submitting ? 'Submitting...' : 'Submit for Approval'}
-          </button>
-        </form>
-        {message && <p className="mt-2 text-sm font-medium">{message}</p>}
-      </div>
+      <LogWorkSheet
+        open={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        onDone={async (msg) => {
+          setMessage(msg ?? 'Saved.');
+          await refresh();
+        }}
+        me={data}
+        mode={sheetMode}
+        initial={sheetInitial}
+      />
     </div>
   );
 }

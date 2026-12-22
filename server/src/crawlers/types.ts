@@ -6,6 +6,7 @@ export interface WorkTypeConfig {
   automation_key: string;
   credit_per_unit: number;
   daily_cap_units: string | null;
+  cap_mode?: string;
   auto_approve: boolean;
   verification_mode: string;
 }

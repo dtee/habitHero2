@@ -10,6 +10,7 @@ import {
   forceBlackout,
   syncAdguard,
 } from '../api';
+import WorkLineItem from '../components/WorkLineItem';
 
 interface BypassTarget {
   type: 'user' | 'device';
@@ -29,6 +30,11 @@ export default function AdminOverview() {
   const [forceBusy, setForceBusy] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [reviewModal, setReviewModal] = useState<{ type: 'adjust' | 'reject'; item: any } | null>(null);
+  const [awardedInput, setAwardedInput] = useState('');
+  const [reviewNote, setReviewNote] = useState('');
+  const [reviewError, setReviewError] = useState('');
+  const [reviewBusy, setReviewBusy] = useState(false);
 
   const anyGroupForce =
     network?.enforcement?.devices?.some((d: any) => d.kind === 'force_group') ?? false;
@@ -55,20 +61,69 @@ export default function AdminOverview() {
     refreshDeviceData();
   }, []);
 
-  const handleApprove = async (id: string) => {
+  const removeSubmission = (id: string) => {
+    setSubmissions((prev) => prev.filter((s) => s.id !== id));
+  };
+
+  const handleApprove = async (item: any) => {
     try {
-      await approveSubmission(id);
-      setMessage('Approved!');
-      setSubmissions(prev => prev.filter(s => s.id !== id));
+      const res = await approveSubmission(item.id);
+      setMessage(`Approved for ${res.credits} credits.`);
+      removeSubmission(item.id);
     } catch (err: any) { setMessage(err.message); }
   };
 
-  const handleReject = async (id: string) => {
+  const openAdjust = (item: any) => {
+    setReviewModal({ type: 'adjust', item });
+    setAwardedInput(String(item.creditsCalculated));
+    setReviewNote('');
+    setReviewError('');
+  };
+
+  const openReject = (item: any) => {
+    setReviewModal({ type: 'reject', item });
+    setReviewNote('');
+    setReviewError('');
+  };
+
+  const submitReview = async () => {
+    if (!reviewModal) return;
+    setReviewError('');
+    const { type, item } = reviewModal;
+    if (type === 'adjust') {
+      const n = Number(awardedInput);
+      if (!Number.isInteger(n) || n < 0) {
+        setReviewError('Awarded credits must be a non-negative whole number');
+        return;
+      }
+      if (n !== item.creditsCalculated && !reviewNote.trim()) {
+        setReviewError('A parent note is required when changing the awarded credits');
+        return;
+      }
+    } else if (!reviewNote.trim()) {
+      setReviewError('A parent note is required to reject an item');
+      return;
+    }
+    setReviewBusy(true);
     try {
-      await rejectSubmission(id, 'Rejected by admin');
-      setMessage('Rejected.');
-      setSubmissions(prev => prev.filter(s => s.id !== id));
-    } catch (err: any) { setMessage(err.message); }
+      if (type === 'adjust') {
+        const n = Number(awardedInput);
+        const res = await approveSubmission(item.id, {
+          awardedCredits: n,
+          note: reviewNote.trim() || undefined,
+        });
+        setMessage(res.status === 'Adjusted' ? `Adjusted to ${res.credits} credits.` : `Approved for ${res.credits} credits.`);
+      } else {
+        await rejectSubmission(item.id, reviewNote.trim());
+        setMessage('Rejected with a parent note.');
+      }
+      removeSubmission(item.id);
+      setReviewModal(null);
+    } catch (err: any) {
+      setReviewError(err.message);
+    } finally {
+      setReviewBusy(false);
+    }
   };
 
   const targets = [
@@ -350,21 +405,24 @@ export default function AdminOverview() {
         ) : (
           <div className="space-y-2">
             {submissions.map((sub) => (
-              <div key={sub.id} className="bg-gray-50 rounded-lg p-3">
-                <div className="flex justify-between items-start">
-                  <div>
-                    <p className="font-medium">{sub.work_type_name}</p>
-                    <p className="text-xs text-gray-500">
-                      {sub.units_claimed} units · {sub.credits_calculated} credits · {sub.source} · {new Date(sub.submitted_at).toLocaleString()}
-                    </p>
-                    {sub.notes && <p className="text-xs text-gray-600 mt-1">"{sub.notes}"</p>}
-                  </div>
-                  <div className="flex gap-1">
-                    <button onClick={() => handleApprove(sub.id)} className="btn btn-success text-xs">Approve</button>
-                    <button onClick={() => handleReject(sub.id)} className="btn btn-danger text-xs">Reject</button>
-                  </div>
-                </div>
-              </div>
+              <WorkLineItem
+                key={sub.id}
+                item={sub}
+                showUser
+                actions={
+                  <>
+                    <button onClick={() => handleApprove(sub)} className="btn btn-success text-xs py-1">
+                      Approve
+                    </button>
+                    <button onClick={() => openAdjust(sub)} className="btn btn-secondary text-xs py-1">
+                      Adjust credits &amp; approve
+                    </button>
+                    <button onClick={() => openReject(sub)} className="btn btn-danger text-xs py-1">
+                      Reject
+                    </button>
+                  </>
+                }
+              />
             ))}
           </div>
         )}
@@ -392,6 +450,90 @@ export default function AdminOverview() {
       </div>
 
       {message && <div className="card"><p className="text-sm font-medium">{message}</p></div>}
+
+      {/* Parent review sheet (adjust / reject) */}
+      {reviewModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 p-0 sm:p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !reviewBusy) setReviewModal(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="review-sheet-title"
+            className="w-full sm:max-w-md bg-white rounded-t-2xl sm:rounded-2xl shadow-xl max-h-[92vh] overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]"
+          >
+            <h2 id="review-sheet-title" className="text-lg font-bold mb-1">
+              {reviewModal.type === 'adjust' ? 'Adjust credits & approve' : 'Reject item'}
+            </h2>
+            <p className="text-xs text-gray-500 mb-3">
+              {reviewModal.item.workTypeName} — {reviewModal.item.quantity} {reviewModal.item.unitLabel}
+              {reviewModal.item.userName ? ` for ${reviewModal.item.userName}` : ''} · calculated{' '}
+              {reviewModal.item.creditsCalculated} credits
+            </p>
+            {reviewModal.type === 'adjust' && (
+              <div className="mb-3">
+                <label htmlFor="review-awarded" className="block text-sm font-medium mb-1">
+                  Awarded credits
+                </label>
+                <input
+                  id="review-awarded"
+                  type="number"
+                  inputMode="numeric"
+                  min="0"
+                  step="1"
+                  value={awardedInput}
+                  onChange={(e) => setAwardedInput(e.target.value)}
+                  className="w-full border rounded-lg px-3 py-2"
+                />
+                <p className="text-xs text-gray-500 mt-1">
+                  If this differs from {reviewModal.item.creditsCalculated}, the item is marked Adjusted. A parent note is required.
+                </p>
+              </div>
+            )}
+            <label htmlFor="review-note" className="block text-sm font-medium mb-1">
+              Parent note {reviewModal.type === 'reject' ? '(required)' : '(required if adjusting)'}
+            </label>
+            <textarea
+              id="review-note"
+              value={reviewNote}
+              onChange={(e) => setReviewNote(e.target.value)}
+              rows={3}
+              className="w-full border rounded-lg px-3 py-2"
+              placeholder={
+                reviewModal.type === 'reject'
+                  ? 'Explain why this item is rejected'
+                  : 'Explain the credit adjustment'
+              }
+            />
+            {reviewError && (
+              <p role="alert" className="text-sm text-red-600 mt-2">
+                {reviewError}
+              </p>
+            )}
+            <div className="flex flex-col-reverse sm:flex-row gap-2 mt-3">
+              <button
+                type="button"
+                onClick={() => setReviewModal(null)}
+                disabled={reviewBusy}
+                className="btn btn-secondary w-full sm:w-auto"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={submitReview}
+                disabled={reviewBusy}
+                className={`btn w-full sm:flex-1 ${reviewModal.type === 'reject' ? 'btn-danger' : 'btn-primary'}`}
+              >
+                {reviewBusy ? 'Saving…' : reviewModal.type === 'reject' ? 'Reject item' : 'Save & approve'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Bypass Modal */}
       {bypassModal && (

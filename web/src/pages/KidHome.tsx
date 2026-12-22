@@ -1,19 +1,30 @@
 import React, { useEffect, useState } from 'react';
 import { Link, Navigate } from 'react-router-dom';
-import { getMe, logout } from '../api';
+import { getMe, logout, cancelSubmission } from '../api';
+import LogWorkSheet, { type LogWorkInitial } from '../components/LogWorkSheet';
+import WorkLineItem, { type UnifiedWorkItem } from '../components/WorkLineItem';
 
 interface MeData {
   user: { displayName: string; role: string };
   balance: number;
   lifetime: { earned: number; spent: number };
   earnToday: Array<{
+    id: string;
     name: string;
     unitLabel: string;
     creditPerUnit: number;
+    capMode: 'hard_cap' | 'uncapped' | 'soft_review';
+    verificationMode: string;
     cap: number | null;
+    reviewAfter: number | null;
     usedToday: number;
+    remainingUnits: number | null;
     remainingCredits: number | null;
   }>;
+  today: string;
+  timezone: string;
+  backdating: { enabledDays: number };
+  recentItems: UnifiedWorkItem[];
   activePass: { packageName: string; startsAt: string; endsAt: string } | null;
   activeBypass: { endsAt: string | null; reason: string } | null;
 }
@@ -31,6 +42,58 @@ function formatCountdown(endsAt: string): string {
 export default function KidHome() {
   const [data, setData] = useState<MeData | null>(null);
   const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheetMode, setSheetMode] = useState<'create' | 'edit'>('create');
+  const [sheetInitial, setSheetInitial] = useState<LogWorkInitial | undefined>(undefined);
+
+  const refresh = async () => {
+    try {
+      setData(await getMe());
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const openCreate = () => {
+    setSheetMode('create');
+    setSheetInitial(undefined);
+    setSheetOpen(true);
+  };
+  const openEdit = (item: UnifiedWorkItem) => {
+    setSheetMode('edit');
+    setSheetInitial({
+      id: item.id,
+      workTypeId: item.workTypeId,
+      units: item.quantity,
+      note: item.userNote ?? '',
+      workDate: item.workDate,
+    });
+    setSheetOpen(true);
+  };
+  const openResubmit = (item: UnifiedWorkItem) => {
+    setSheetMode('create');
+    setSheetInitial({
+      workTypeId: item.workTypeId,
+      units: item.quantity,
+      note: item.userNote ?? '',
+      workDate: item.workDate,
+    });
+    setSheetOpen(true);
+  };
+  const handleCancel = async (item: UnifiedWorkItem) => {
+    if (!window.confirm(`Cancel this ${item.workTypeName} entry? This releases its daily units and moves no credits.`)) {
+      return;
+    }
+    try {
+      await cancelSubmission(item.id);
+      setMessage('Pending item cancelled.');
+      await refresh();
+    } catch (err: any) {
+      setMessage(err.message);
+      await refresh();
+    }
+  };
 
   const handleLogout = async () => {
     try {
@@ -121,20 +184,34 @@ export default function KidHome() {
         <h2 className="text-lg font-bold mb-2">Earn Today</h2>
         <div className="space-y-2">
           {data.earnToday.map((item) => (
-            <div key={item.name} className="flex justify-between items-center bg-gray-50 rounded-lg p-2">
-              <div>
+            <div key={item.id} className="flex justify-between items-center gap-2 bg-gray-50 rounded-lg p-2">
+              <div className="min-w-0">
                 <p className="text-sm font-medium">{item.name}</p>
-                <p className="text-xs text-gray-500">
-                  {item.cap !== null
-                    ? `${item.usedToday} / ${item.cap} ${item.unitLabel}s used`
-                    : `${item.usedToday} ${item.unitLabel}s done`}
-                </p>
-              </div>
-              <div className="text-right">
-                {item.remainingCredits !== null && item.remainingCredits > 0 ? (
-                  <span className="text-sm text-green-600 font-medium">+{item.remainingCredits} credits left</span>
+                {item.capMode === 'hard_cap' ? (
+                  <p className="text-xs text-gray-500">
+                    {item.usedToday} / {item.cap} {item.unitLabel}s used
+                  </p>
+                ) : item.capMode === 'soft_review' ? (
+                  <p className="text-xs text-orange-600">
+                    {item.usedToday} used · parent review after {item.reviewAfter ?? item.cap} {item.unitLabel}s
+                  </p>
                 ) : (
-                  <span className="text-sm text-gray-400">Cap reached</span>
+                  <p className="text-xs text-gray-500">
+                    {item.usedToday} {item.unitLabel}s done · No daily limit
+                  </p>
+                )}
+              </div>
+              <div className="text-right shrink-0">
+                {item.capMode === 'hard_cap' ? (
+                  item.remainingCredits !== null && item.remainingCredits > 0 ? (
+                    <span className="text-sm text-green-600 font-medium">+{item.remainingCredits} credits left</span>
+                  ) : (
+                    <span className="text-sm text-gray-400">Cap reached</span>
+                  )
+                ) : item.capMode === 'soft_review' ? (
+                  <span className="text-xs text-orange-600">No hard limit</span>
+                ) : (
+                  <span className="text-xs text-gray-500">No daily limit</span>
                 )}
               </div>
             </div>
@@ -142,13 +219,54 @@ export default function KidHome() {
         </div>
       </div>
 
+      {/* Recent work — unified manual + automated line items */}
+      <div className="card">
+        <div className="flex justify-between items-center mb-2">
+          <h2 className="text-lg font-bold">Recent work</h2>
+          <Link to="/calendar" className="text-sm text-blue-600">Open Calendar</Link>
+        </div>
+        {data.recentItems.length === 0 ? (
+          <p className="text-sm text-gray-500">No work logged yet. Tap Log work to start.</p>
+        ) : (
+          <div className="space-y-2">
+            {data.recentItems.map((item) => (
+              <WorkLineItem
+                key={item.id}
+                item={item}
+                timezone={data.timezone}
+                onEdit={openEdit}
+                onCancel={handleCancel}
+                onResubmit={openResubmit}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {message && (
+        <div className="card"><p className="text-sm font-medium">{message}</p></div>
+      )}
+
       {/* Quick Actions */}
       <div className="flex flex-wrap gap-2">
+        <button onClick={openCreate} className="btn btn-success flex-1 text-center">Log work</button>
         <Link to="/earn" className="btn btn-primary flex-1 text-center">Check My Work</Link>
         <Link to="/store" className="btn btn-success flex-1 text-center">Redeem Credits</Link>
-        <Link to="/history" className="btn btn-secondary flex-1 text-center">History</Link>
+        <Link to="/calendar" className="btn btn-secondary flex-1 text-center">Calendar</Link>
         <Link to="/accounts" className="btn btn-secondary flex-1 text-center">Linked Accounts</Link>
       </div>
+
+      <LogWorkSheet
+        open={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        onDone={async (msg) => {
+          setMessage(msg ?? 'Work logged.');
+          await refresh();
+        }}
+        me={data}
+        mode={sheetMode}
+        initial={sheetInitial}
+      />
     </div>
   );
 }

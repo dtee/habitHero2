@@ -1,65 +1,99 @@
 /**
- * Unit tests for credit math (credit-economy.md rules).
- * Run: node --test src/services/credit.test.ts (with tsx)
+ * Unit tests for credit math (specs/spec.md §7.2 cap modes).
+ * Run: npm test (tsx --test)
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { inBonusWindow, localTimeString } from './credit.js';
+import {
+  inBonusWindow,
+  localTimeString,
+  evaluateCap,
+  householdDateString,
+  parseBackdatingDays,
+  addDays,
+  type CapMode,
+} from './credit.js';
 
-// Inline the pure credit math for testing (no DB needed)
-function computeCreditsInline(
+function evalCap(
+  capMode: CapMode,
   creditPerUnit: number,
   claimedUnits: number,
   usedToday: number,
   dailyCapUnits: number | null,
   bonusMultiplier = 1,
   bonusApplied = false
-): { credits: number; capped: boolean } {
-  const remaining = dailyCapUnits === null ? claimedUnits : Math.max(0, dailyCapUnits - usedToday);
-  const allowed = Math.min(claimedUnits, remaining);
-  const credits = Math.round(allowed * creditPerUnit * (bonusApplied ? bonusMultiplier : 1));
-  return { credits, capped: allowed < claimedUnits };
+) {
+  return evaluateCap({
+    capMode,
+    dailyCapUnits,
+    creditPerUnit,
+    claimedUnits,
+    usedToday,
+    bonusMultiplier,
+    bonusApplied,
+  });
 }
 
-describe('Credit math (credit-economy.md)', () => {
+describe('Credit math — hard_cap', () => {
   it('linear rate: 2 credits per exercise', () => {
-    const { credits, capped } = computeCreditsInline(2, 5, 0, 8);
-    assert.strictEqual(credits, 10);
-    assert.strictEqual(capped, false);
+    const r = evalCap('hard_cap', 2, 5, 0, 8);
+    assert.strictEqual(r.credits, 10);
+    assert.strictEqual(r.overLimit, false);
   });
 
-  it('daily cap clamps excess units', () => {
-    const { credits, capped } = computeCreditsInline(2, 10, 6, 8);
-    // cap 8, used 6 → remaining 2 → 2 units × 2 cr = 4 credits
-    assert.strictEqual(credits, 4);
-    assert.strictEqual(capped, true);
+  it('rejects a request above the remaining limit instead of clamping', () => {
+    const r = evalCap('hard_cap', 2, 10, 6, 8);
+    // cap 8, used 6 → remaining 2; requesting 10 is rejected as a whole
+    assert.strictEqual(r.overLimit, true);
+    assert.strictEqual(r.credits, 0);
+    assert.strictEqual(r.remaining, 2);
   });
 
-  it('cap already reached → zero credits', () => {
-    const { credits, capped } = computeCreditsInline(1, 5, 30, 30);
-    assert.strictEqual(credits, 0);
-    assert.strictEqual(capped, true);
+  it('accepts a request exactly at the remaining limit', () => {
+    const r = evalCap('hard_cap', 2, 2, 6, 8);
+    assert.strictEqual(r.overLimit, false);
+    assert.strictEqual(r.credits, 4);
   });
 
-  it('uncapped work type passes through', () => {
-    const { credits, capped } = computeCreditsInline(10, 3, 0, null);
-    assert.strictEqual(credits, 30);
-    assert.strictEqual(capped, false);
+  it('cap already reached rejects any new units', () => {
+    const r = evalCap('hard_cap', 1, 5, 30, 30);
+    assert.strictEqual(r.overLimit, true);
+    assert.strictEqual(r.credits, 0);
   });
 
   it('Keybr: 1 credit per minute, cap 30', () => {
-    const { credits } = computeCreditsInline(1, 12, 0, 30);
-    assert.strictEqual(credits, 12);
+    assert.strictEqual(evalCap('hard_cap', 1, 12, 0, 30).credits, 12);
+  });
+});
+
+describe('Credit math — uncapped', () => {
+  it('no daily limit; accepts any quantity', () => {
+    const r = evalCap('uncapped', 2, 100, 0, null);
+    assert.strictEqual(r.credits, 200);
+    assert.strictEqual(r.cap, null);
+    assert.strictEqual(r.overLimit, false);
   });
 
-  it('Chess: 1 credit per 5-min block, cap 12 blocks', () => {
-    const { credits } = computeCreditsInline(1, 8, 0, 12);
-    assert.strictEqual(credits, 8);
+  it('ignores a configured number when uncapped', () => {
+    const r = evalCap('uncapped', 2, 20, 15, 8);
+    assert.strictEqual(r.credits, 40);
+    assert.strictEqual(r.overLimit, false);
+  });
+});
+
+describe('Credit math — soft_review', () => {
+  it('never blocks; credits full quantity', () => {
+    const r = evalCap('soft_review', 2, 20, 8, 8);
+    assert.strictEqual(r.overLimit, false);
+    assert.strictEqual(r.credits, 40);
   });
 
-  it('rounds fractional credits', () => {
-    const { credits } = computeCreditsInline(2, 3.5, 0, null);
-    assert.strictEqual(credits, 7); // 3.5 × 2 = 7
+  it('flags items that push today above the threshold', () => {
+    const over = evalCap('soft_review', 2, 5, 6, 8); // used+claimed = 11 > 8
+    assert.strictEqual(over.reviewFlag, true);
+    assert.strictEqual(over.credits, 10);
+    const atOrBelow = evalCap('soft_review', 2, 2, 6, 8); // 8 <= 8
+    assert.strictEqual(atOrBelow.reviewFlag, false);
   });
 });
 
@@ -73,7 +107,6 @@ describe('Early-bird bonus window matching', () => {
   });
 
   it('matches times inside a window that wraps past midnight', () => {
-    // 22:00 → 06:00
     assert.ok(inBonusWindow('22:00:00', '06:00:00', '23:30:00'));
     assert.ok(inBonusWindow('22:00:00', '06:00:00', '02:00:00'));
     assert.ok(inBonusWindow('22:00:00', '06:00:00', '22:00:00'));
@@ -88,29 +121,53 @@ describe('Early-bird bonus window matching', () => {
   });
 
   it('bonus multiplier applies on top of the linear rate', () => {
-    // Khan: 2 cr/exercise, cap 8, 4 exercises in window at 2×
-    const { credits } = computeCreditsInline(2, 4, 0, 8, 2, true);
-    assert.strictEqual(credits, 16);
-    // Same work outside the window earns normal credits
-    const { credits: normal } = computeCreditsInline(2, 4, 0, 8, 2, false);
-    assert.strictEqual(normal, 8);
+    const inWindow = evalCap('hard_cap', 2, 4, 0, 8, 2, true);
+    assert.strictEqual(inWindow.credits, 16);
+    const outside = evalCap('hard_cap', 2, 4, 0, 8, 2, false);
+    assert.strictEqual(outside.credits, 8);
   });
 
   it('bonus multiplies credits but the cap still counts units', () => {
-    // cap 8, used 6 → remaining 2 units; bonus 2× on those 2 units
-    const { credits, capped } = computeCreditsInline(2, 10, 6, 8, 2, true);
-    assert.strictEqual(credits, 8); // 2 units × 2 cr × 2 bonus
-    assert.strictEqual(capped, true);
+    // cap 8, used 6 → 2 remaining; a 10-unit request is rejected, not clamped
+    const r = evalCap('hard_cap', 2, 10, 6, 8, 2, true);
+    assert.strictEqual(r.overLimit, true);
+    assert.strictEqual(r.credits, 0);
+    // exactly at remaining: 2 units × 2 cr × 2 bonus
+    const ok = evalCap('hard_cap', 2, 2, 6, 8, 2, true);
+    assert.strictEqual(ok.credits, 8);
   });
 
   it('multiplier below 1 is clamped to 1 (no negative bonus)', () => {
-    const { credits } = computeCreditsInline(2, 4, 0, null, Math.max(1, 0.5), true);
-    assert.strictEqual(credits, 8); // clamped to 1×
+    const r = evalCap('uncapped', 2, 4, 0, null, 0.5, true);
+    assert.strictEqual(r.credits, 8);
+    assert.strictEqual(r.bonusMultiplier, 1);
   });
 
   it('localTimeString formats household wall clock', () => {
     const noonPacific = new Date('2026-12-22T20:00:00Z'); // 12:00 PST
     assert.strictEqual(localTimeString(noonPacific, 'America/Los_Angeles'), '12:00:00');
+  });
+});
+
+describe('Household date helpers', () => {
+  it('uses household timezone around UTC midnight', () => {
+    // 2026-12-23T06:30Z is still 2026-12-22 in Los Angeles (PST)
+    const instant = new Date('2026-12-23T06:30:00Z');
+    assert.strictEqual(householdDateString(instant, 'America/Los_Angeles'), '2026-12-22');
+    assert.strictEqual(householdDateString(instant, 'UTC'), '2026-12-23');
+  });
+
+  it('backdating setting parses safely (off by default)', () => {
+    assert.strictEqual(parseBackdatingDays(undefined), 0);
+    assert.strictEqual(parseBackdatingDays('0'), 0);
+    assert.strictEqual(parseBackdatingDays('abc'), 0);
+    assert.strictEqual(parseBackdatingDays('-3'), 0);
+    assert.strictEqual(parseBackdatingDays('7'), 7);
+  });
+
+  it('addDays handles month boundaries', () => {
+    assert.strictEqual(addDays('2026-03-01', -1), '2026-02-28');
+    assert.strictEqual(addDays('2026-12-31', 1), '2027-01-01');
   });
 });
 
@@ -127,11 +184,9 @@ describe('Redemption validation rules', () => {
   });
 
   it('fixed block ends at window_end, unused minutes not refunded', () => {
-    // Morning Block: 09:00–11:00 = 120 min
     const windowEnd = new Date('2026-12-20T11:00:00');
     const redeemAt = new Date('2026-12-20T10:30:00');
     const unusedMinutes = (windowEnd.getTime() - redeemAt.getTime()) / 60000;
-    // If redeemed at 10:30, only 30 min remain — no refund of the other 90
     assert.ok(unusedMinutes <= 120);
   });
 
@@ -140,7 +195,6 @@ describe('Redemption validation rules', () => {
     const deduction = -25;
     const newBalance = balance + deduction;
     assert.ok(newBalance < 0, 'balance goes negative');
-    // Redemption blocked until repaid
     assert.ok(newBalance < 30, 'cannot redeem Quick 30');
   });
 });

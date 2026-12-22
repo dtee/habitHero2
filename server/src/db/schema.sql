@@ -118,6 +118,9 @@ CREATE TABLE work_types (
     bonus_window_start TIME,                           -- NULL = no bonus window configured
     bonus_window_end   TIME,                           -- NULL = no bonus window configured
     bonus_multiplier   NUMERIC(4,2) NOT NULL DEFAULT 1 CHECK (bonus_multiplier >= 1), -- early-bird bonus (household-tz wall clock)
+    cap_mode           TEXT NOT NULL DEFAULT 'hard_cap'
+                       CHECK (cap_mode IN ('hard_cap','uncapped','soft_review')),
+    CHECK (cap_mode = 'uncapped' OR daily_cap_units IS NOT NULL),
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -131,7 +134,13 @@ CREATE TABLE work_submissions (
     credits_calculated INTEGER NOT NULL CHECK (credits_calculated >= 0),
     source             TEXT NOT NULL CHECK (source IN ('MANUAL','AUTO_SCRIPT')),
     status             TEXT NOT NULL DEFAULT 'PENDING'
-                       CHECK (status IN ('PENDING','APPROVED','REJECTED')),
+                       CHECK (status IN ('PENDING','APPROVED','REJECTED','CANCELLED')),
+    credits_awarded   INTEGER CHECK (credits_awarded IS NULL OR credits_awarded >= 0),
+    work_date         DATE,                                  -- household-tz day; NULL = submitted_at day
+    review_flag       BOOLEAN NOT NULL DEFAULT false,        -- soft_review threshold crossed
+    cancellation_note TEXT,
+    cancelled_by      UUID REFERENCES users(id),
+    idempotency_key   TEXT,                                  -- manual submit dedupe
     evidence_json      JSONB,                          -- auto: session ids + counters; manual: notes
     notes              TEXT,
     submitted_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -142,6 +151,9 @@ CREATE TABLE work_submissions (
 CREATE INDEX idx_submissions_user_time ON work_submissions (user_id, submitted_at DESC);
 CREATE INDEX idx_submissions_pending   ON work_submissions (status) WHERE status = 'PENDING';
 CREATE INDEX idx_submissions_account   ON work_submissions (user_account_id);
+CREATE UNIQUE INDEX uq_work_submissions_user_idempotency
+    ON work_submissions (user_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
 
 -- 6. Access Packages & Redemptions ---------------------------------
 CREATE TABLE access_packages (
@@ -192,6 +204,21 @@ CREATE TABLE manual_bypass (
 CREATE INDEX idx_manual_bypass_user ON manual_bypass(user_id) WHERE status = 'ACTIVE';
 CREATE INDEX idx_manual_bypass_device ON manual_bypass(device_id) WHERE status = 'ACTIVE';
 
+-- 7b. Force-block intervals -----------------------------------------
+-- One row per target force-block turn-on; ended_at closes it. Used by the
+-- Calendar Month "parent-blocked" marker (spec.md §8.3).
+CREATE TABLE force_block_intervals (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope       TEXT NOT NULL CHECK (scope IN ('USER','DEVICE','GROUP','ALL')),
+    target_id   UUID,
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ended_at    TIMESTAMPTZ,
+    created_by  UUID REFERENCES users(id),
+    CHECK (ended_at IS NULL OR ended_at > started_at)
+);
+CREATE INDEX idx_force_block_intervals_user_time ON force_block_intervals (user_id, started_at, ended_at);
+
 -- 8. Immutable Credit Ledger ---------------------------------------
 -- Append-only: all credit changes go through CreditService, which
 -- INSERTs rows here and never UPDATEs. Balance is derived.
@@ -233,6 +260,23 @@ CREATE TABLE provider_watermarks (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (work_type_id, user_account_id)
 );
+
+-- 9b. Work Ingestions (durable automated-ingest identity) ------------------
+-- One row per ingested provider item / watermark delta. A unique key makes a
+-- repeated or concurrent automated sync a no-op; the watermark advances only
+-- after the submission + ledger commit succeed (spec.md §7.4).
+CREATE TABLE work_ingestions (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id          UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_account_id  UUID REFERENCES user_accounts(id) ON DELETE SET NULL,
+    work_type_id     UUID NOT NULL REFERENCES work_types(id) ON DELETE CASCADE,
+    provider         TEXT NOT NULL,
+    identity_key     TEXT NOT NULL,
+    submission_id    UUID REFERENCES work_submissions(id) ON DELETE SET NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_account_id, work_type_id, provider, identity_key)
+);
+CREATE INDEX idx_work_ingestions_lookup ON work_ingestions (user_id, work_type_id, provider);
 
 -- 10. Automation Runs ------------------------------------------------
 CREATE TABLE automation_runs (

@@ -5,9 +5,7 @@ import './index.css';
 import KidHome from './pages/KidHome';
 import KidEarn from './pages/KidEarn';
 import KidStore from './pages/KidStore';
-import KidHistory from './pages/KidHistory';
 import AdminOverview from './pages/AdminOverview';
-import AdminCalendar from './pages/AdminCalendar';
 import AdminDevices from './pages/AdminDevices';
 import AdminWhitelist from './pages/AdminWhitelist';
 import AdminRules from './pages/AdminRules';
@@ -16,6 +14,7 @@ import AdminSettings from './pages/AdminSettings';
 import AdminUsers from './pages/AdminUsers';
 import MyAccounts from './pages/MyAccounts';
 import AdminLayout from './components/AdminLayout';
+import CalendarPage from './pages/CalendarPage';
 
 const root = ReactDOM.createRoot(document.getElementById('root')!);
 root.render(
@@ -25,10 +24,11 @@ root.render(
         <Route path="/" element={<KidHome />} />
         <Route path="/earn" element={<KidEarn />} />
         <Route path="/store" element={<KidStore />} />
-        <Route path="/history" element={<KidHistory />} />
+        <Route path="/history" element={<Navigate to="/calendar" replace />} />
+        <Route path="/calendar" element={<CalendarPage />} />
         <Route path="/accounts" element={<MyAccounts />} />
         <Route path="/admin" element={<AdminLayout><AdminOverview /></AdminLayout>} />
-        <Route path="/admin/calendar" element={<AdminLayout><AdminCalendar /></AdminLayout>} />
+        <Route path="/admin/calendar" element={<Navigate to="/calendar" replace />} />
         <Route path="/admin/devices" element={<AdminLayout><AdminDevices /></AdminLayout>} />
         <Route path="/admin/whitelist" element={<AdminLayout><AdminWhitelist /></AdminLayout>} />
         <Route path="/admin/rules" element={<AdminLayout><AdminRules /></AdminLayout>} />

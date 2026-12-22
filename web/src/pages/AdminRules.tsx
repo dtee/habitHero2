@@ -7,6 +7,7 @@ interface WorkTypeRow {
   unit_label: string;
   credit_per_unit: number;
   daily_cap_units: string | null;
+  cap_mode: 'hard_cap' | 'uncapped' | 'soft_review';
   verification_mode: string;
   automation_key: string | null;
   auto_approve: boolean;
@@ -22,11 +23,17 @@ interface BonusDraft {
   open: boolean;
 }
 
+interface CapDraft {
+  mode: 'hard_cap' | 'uncapped' | 'soft_review';
+  threshold: string;
+}
+
 export default function AdminRules() {
   const [workTypes, setWorkTypes] = useState<WorkTypeRow[]>([]);
   const [packages, setPackages] = useState<any[]>([]);
   const [message, setMessage] = useState('');
   const [drafts, setDrafts] = useState<Record<string, BonusDraft>>({});
+  const [capDrafts, setCapDrafts] = useState<Record<string, CapDraft>>({});
 
   useEffect(() => {
     getWorkTypes().then(res => setWorkTypes(res.workTypes)).catch(console.error);
@@ -48,43 +55,70 @@ export default function AdminRules() {
     });
   };
 
-  const handleSaveWorkType = async (name: string, field: string, value: any) => {
-    const wt = workTypes.find(w => w.name === name);
-    if (!wt) return;
-    try {
-      await saveWorkType({
-        name,
-        unitLabel: wt.unit_label,
-        creditPerUnit: Number(wt.credit_per_unit),
-        dailyCapUnits: wt.daily_cap_units ? Number(wt.daily_cap_units) : null,
-        verificationMode: wt.verification_mode,
-        automationKey: wt.automation_key,
-        autoApprove: field === 'auto_approve' ? !wt.auto_approve : wt.auto_approve,
-        [field === 'credit_per_unit' ? 'creditPerUnit' : field === 'daily_cap_units' ? 'dailyCapUnits' : 'autoApprove']: value,
-      });
-      setMessage('Saved');
-      getWorkTypes().then(r => setWorkTypes(r.workTypes));
-    } catch (err: any) { setMessage(err.message); }
+  const capDraftFor = (wt: WorkTypeRow): CapDraft =>
+    capDrafts[wt.id] ?? {
+      mode: wt.cap_mode ?? (wt.daily_cap_units !== null ? 'hard_cap' : 'uncapped'),
+      threshold: wt.daily_cap_units !== null ? String(Number(wt.daily_cap_units)) : '',
+    };
+
+  const setCapDraft = (id: string, patch: Partial<CapDraft>) => {
+    setCapDrafts(prev => {
+      const wt = workTypes.find(w => w.id === id);
+      const cur =
+        prev[id] ??
+        (wt
+          ? {
+              mode: (wt.cap_mode ?? 'hard_cap') as CapDraft['mode'],
+              threshold: wt.daily_cap_units !== null ? String(Number(wt.daily_cap_units)) : '',
+            }
+          : { mode: 'hard_cap' as const, threshold: '' });
+      return { ...prev, [id]: { ...cur, ...patch } };
+    });
   };
 
-  const handleSaveBonus = async (wt: WorkTypeRow) => {
-    const d = draftFor(wt);
+  const saveWt = async (wt: WorkTypeRow, overrides: Record<string, unknown> = {}) => {
     try {
       await saveWorkType({
         name: wt.name,
         unitLabel: wt.unit_label,
         creditPerUnit: Number(wt.credit_per_unit),
         dailyCapUnits: wt.daily_cap_units ? Number(wt.daily_cap_units) : null,
+        capMode: wt.cap_mode ?? (wt.daily_cap_units ? 'hard_cap' : 'uncapped'),
         verificationMode: wt.verification_mode,
         automationKey: wt.automation_key,
         autoApprove: wt.auto_approve,
-        bonusWindowStart: d.start || null,
-        bonusWindowEnd: d.end || null,
-        bonusMultiplier: d.multiplier ? Number(d.multiplier) : 1,
+        bonusWindowStart: wt.bonus_window_start,
+        bonusWindowEnd: wt.bonus_window_end,
+        bonusMultiplier: Number(wt.bonus_multiplier ?? 1),
+        ...overrides,
       });
-      setMessage(`Saved bonus settings for ${wt.name}`);
+      setMessage('Saved');
       getWorkTypes().then(r => setWorkTypes(r.workTypes));
     } catch (err: any) { setMessage(err.message); }
+  };
+
+  const handleSaveCap = async (wt: WorkTypeRow) => {
+    const d = capDraftFor(wt);
+    if (d.mode !== 'uncapped') {
+      const n = Number(d.threshold);
+      if (!Number.isFinite(n) || n <= 0) {
+        setMessage('Enter a positive daily limit / review threshold, or choose Uncapped');
+        return;
+      }
+    }
+    await saveWt(wt, {
+      capMode: d.mode,
+      dailyCapUnits: d.mode === 'uncapped' ? null : Number(d.threshold),
+    });
+  };
+
+  const handleSaveBonus = async (wt: WorkTypeRow) => {
+    const d = draftFor(wt);
+    await saveWt(wt, {
+      bonusWindowStart: d.start || null,
+      bonusWindowEnd: d.end || null,
+      bonusMultiplier: d.multiplier ? Number(d.multiplier) : 1,
+    });
   };
 
   const bonusLabel = (wt: WorkTypeRow): string => {
@@ -104,6 +138,7 @@ export default function AdminRules() {
         <div className="space-y-2">
           {workTypes.map((wt) => {
             const d = draftFor(wt);
+            const cd = capDraftFor(wt);
             return (
               <div key={wt.id} className="bg-gray-50 rounded-lg p-3">
                 <div className="flex justify-between items-start">
@@ -111,7 +146,9 @@ export default function AdminRules() {
                     <p className="font-medium text-sm">{wt.name}</p>
                     <p className="text-xs text-gray-500">
                       {wt.credit_per_unit} cr/{wt.unit_label}
-                      {wt.daily_cap_units !== null && ` · cap ${wt.daily_cap_units}/day`}
+                      {wt.cap_mode === 'hard_cap' && ` · hard cap ${wt.daily_cap_units}/day`}
+                      {wt.cap_mode === 'soft_review' && ` · review after ${wt.daily_cap_units}/day`}
+                      {wt.cap_mode === 'uncapped' && ' · No daily limit'}
                       {wt.automation_key && ` · auto: ${wt.automation_key}`}
                       {bonusLabel(wt)}
                     </p>
@@ -121,10 +158,52 @@ export default function AdminRules() {
                     <input
                       type="checkbox"
                       checked={wt.auto_approve}
-                      onChange={() => handleSaveWorkType(wt.name, 'auto_approve', !wt.auto_approve)}
+                      onChange={() => saveWt(wt, { autoApprove: !wt.auto_approve })}
                       className="rounded"
                     />
                   </div>
+                </div>
+
+                {/* Cap mode (spec §7.2) */}
+                <div className="mt-2 flex flex-wrap items-end gap-2">
+                  <div>
+                    <label htmlFor={`cap-mode-${wt.id}`} className="block text-[11px] text-gray-500">
+                      Cap mode
+                    </label>
+                    <select
+                      id={`cap-mode-${wt.id}`}
+                      value={cd.mode}
+                      onChange={(e) => setCapDraft(wt.id, { mode: e.target.value as CapDraft['mode'] })}
+                      className="rounded border text-xs px-2 py-1"
+                    >
+                      <option value="hard_cap">Hard cap (reject over limit)</option>
+                      <option value="uncapped">Uncapped (no daily limit)</option>
+                      <option value="soft_review">Soft review (flag + hold over threshold)</option>
+                    </select>
+                  </div>
+                  {cd.mode !== 'uncapped' && (
+                    <div>
+                      <label htmlFor={`cap-threshold-${wt.id}`} className="block text-[11px] text-gray-500">
+                        {cd.mode === 'soft_review' ? 'Review threshold' : 'Daily limit'} ({wt.unit_label}s)
+                      </label>
+                      <input
+                        id={`cap-threshold-${wt.id}`}
+                        type="number"
+                        min={0.01}
+                        step="1"
+                        value={cd.threshold}
+                        onChange={(e) => setCapDraft(wt.id, { threshold: e.target.value })}
+                        className="rounded border text-xs px-2 py-1 w-24"
+                      />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="text-xs rounded bg-blue-600 text-white px-3 py-1"
+                    onClick={() => handleSaveCap(wt)}
+                  >
+                    Save cap
+                  </button>
                 </div>
 
                 {/* Early-bird bonus */}

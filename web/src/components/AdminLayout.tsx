@@ -9,7 +9,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { to: '/admin', label: 'Overview' },
-  { to: '/admin/calendar', label: 'Calendar' },
+  { to: '/calendar', label: 'Calendar' },
   { to: '/admin/devices', label: 'Devices' },
   { to: '/admin/whitelist', label: 'Whitelist' },
   { to: '/admin/rules', label: 'Rules' },

@@ -3,6 +3,17 @@
  */
 const BASE = '';
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export async function api(path: string, options: RequestInit = {}) {
   const res = await fetch(`${BASE}${path}`, {
     ...options,
@@ -19,7 +30,7 @@ export async function api(path: string, options: RequestInit = {}) {
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.error ?? `HTTP ${res.status}`);
+    throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status, body.code);
   }
   return res.json();
 }
@@ -43,10 +54,38 @@ export async function redeem(packageId: string) {
   });
 }
 
-export async function submitWork(workTypeId: string, units: number, note?: string) {
+export async function submitWork(
+  workTypeId: string,
+  units: number,
+  note?: string,
+  opts?: { workDate?: string; idempotencyKey?: string }
+) {
   return api('/api/submissions', {
     method: 'POST',
-    body: JSON.stringify({ workTypeId, units, note }),
+    body: JSON.stringify({
+      workTypeId,
+      units,
+      note,
+      workDate: opts?.workDate,
+      idempotencyKey: opts?.idempotencyKey,
+    }),
+  });
+}
+
+export async function editSubmission(
+  id: string,
+  data: { units?: number; note?: string; workTypeId?: string; workDate?: string }
+) {
+  return api(`/api/submissions/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function cancelSubmission(id: string, reason?: string) {
+  return api(`/api/submissions/${id}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
   });
 }
 
@@ -63,22 +102,39 @@ export async function getSubmissions() {
   return api('/api/admin/submissions');
 }
 
-export async function approveSubmission(id: string, creditsOverride?: number) {
+export async function approveSubmission(
+  id: string,
+  opts?: { awardedCredits?: number; note?: string }
+) {
   return api(`/api/admin/submissions/${id}/approve`, {
     method: 'POST',
-    body: JSON.stringify({ creditsOverride }),
+    body: JSON.stringify({ awardedCredits: opts?.awardedCredits, note: opts?.note }),
   });
 }
 
-export async function rejectSubmission(id: string, reason?: string) {
+export async function rejectSubmission(id: string, note: string) {
   return api(`/api/admin/submissions/${id}/reject`, {
     method: 'POST',
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ note }),
   });
 }
 
 export async function getCalendar(date?: string) {
   return api(`/api/admin/calendar${date ? `?date=${date}` : ''}`);
+}
+
+export async function getCalendarView(params: {
+  view: string;
+  date?: string;
+  userId?: string;
+  days?: number;
+}) {
+  const q = new URLSearchParams();
+  q.set('view', params.view);
+  if (params.date) q.set('date', params.date);
+  if (params.userId) q.set('userId', params.userId);
+  if (params.days) q.set('days', String(params.days));
+  return api(`/api/calendar?${q.toString()}`);
 }
 
 export async function createOverride(userId: string, delta: number, reason: string) {

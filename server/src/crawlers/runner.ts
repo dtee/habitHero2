@@ -2,18 +2,21 @@
  * Auto-check runner — loops over every active linked account of a user and
  * runs the matching provider adapter for each one.
  *
- * Per account/work type:
+ * Per account/work type (specs/spec.md §7.2, §7.4):
  *   1. Read that account's provider_watermarks row
  *   2. Adapter fetches the account's current provider state and computes a delta
- *   3. Credits = delta × credit_per_unit, clamped by the user's remaining daily cap
- *   4. Insert work_submissions (source=AUTO_SCRIPT, user_account_id, status per auto_approve)
- *   5. Advance the account's watermark; write automation_runs summary
+ *   3. Evaluate cap mode: hard_cap over-limit -> zero-credit informational item;
+ *      soft_review over threshold -> Pending review flag; auto_approve -> awarded
+ *   4. Ingest under a durable identity (work_ingestions unique key) together with
+ *      the submission, ledger entry and watermark — one transaction, so repeats
+ *      and concurrent runs are no-ops and Rejected items never reappear
+ *   5. Write automation_runs summary
  *
  * Failures are isolated per account so one expired session or bad link never
  * blocks the user's other accounts.
  */
-import { query, one, many } from '../db/pool.js';
-import { appendLedger, computeCredits } from '../services/credit.js';
+import { pool, query, one, many } from '../db/pool.js';
+import { appendLedgerWithClient, computeCredits, householdDateString } from '../services/credit.js';
 import { getSettings, encryptSecret, decryptSecret } from '../services/settings.js';
 import { normalizeDateOnly } from './util.js';
 import type {
@@ -21,6 +24,7 @@ import type {
   ProviderAdapter,
   WatermarkState,
   WorkTypeConfig,
+  WorkTypeObservation,
 } from './types.js';
 import { providerAdapters } from './registry.js';
 
@@ -43,6 +47,11 @@ export interface AccountSummary {
   status: 'ok' | 'error' | 'skipped';
   credits: number;
   units: number;
+  /** Counts for the user-facing Check my work summary. */
+  newItems?: number;
+  creditedItems?: number;
+  reviewItems?: number;
+  zeroCreditItems?: number;
   /** Site attributes collected for the account today (time, lessons, games...). */
   attributes?: Record<string, string | number>;
   /** Per-work-type detail for work awarded in this run. */
@@ -50,6 +59,10 @@ export interface AccountSummary {
     name: string;
     units: number;
     credits: number;
+    status?: 'PENDING' | 'APPROVED';
+    reviewFlag?: boolean;
+    creditsCalculated?: number;
+    zeroCreditReason?: string;
     attributes: Record<string, string | number>;
   }>;
   error?: string;
@@ -59,9 +72,36 @@ export interface AccountSummary {
 export interface RunResult {
   runId: string;
   status: 'SUCCESS' | 'PARTIAL' | 'FAILED';
+  /** Actual credits added to the ledger in this run. */
   creditsAwarded: number;
   accounts: AccountSummary[];
+  newItems?: number;
+  creditedItems?: number;
+  reviewItems?: number;
+  zeroCreditItems?: number;
   error?: string;
+}
+
+export interface IngestInput {
+  workTypeId: string;
+  userId: string;
+  accountId: string;
+  provider: string;
+  units: number;
+  creditsCalculated: number;
+  /** null = not awarded (Pending); 0 allowed for zero-credit informational items. */
+  creditsAwarded: number | null;
+  status: 'PENDING' | 'APPROVED';
+  reviewFlag: boolean;
+  workDate: string;
+  evidence: Record<string, unknown>;
+  identityKey: string;
+  nextWatermark: WatermarkState;
+}
+
+export interface IngestResult {
+  inserted: boolean;
+  submissionId?: string;
 }
 
 export interface RunnerDeps {
@@ -69,21 +109,21 @@ export interface RunnerDeps {
   getWorkTypes(): Promise<WorkTypeConfig[]>;
   getAccounts(userId: string): Promise<RunnerAccountRow[]>;
   getWatermark(workTypeId: string, accountId: string): Promise<WatermarkState | null>;
-  upsertWatermark(workTypeId: string, accountId: string, watermark: WatermarkState): Promise<void>;
-  insertSubmission(input: {
-    workTypeId: string;
-    userId: string;
-    accountId: string;
-    units: number;
-    credits: number;
-    autoApprove: boolean;
-    evidence: Record<string, unknown>;
-  }): Promise<void>;
+  ingestSubmission(input: IngestInput): Promise<IngestResult>;
   computeCredits(
     workTypeId: string,
     userId: string,
-    units: number
-  ): Promise<{ credits: number; capped: boolean; bonusApplied?: boolean; bonusMultiplier?: number }>;
+    units: number,
+    options?: { workDate?: string }
+  ): Promise<{
+    credits: number;
+    fullCredits?: number;
+    capMode?: string;
+    overLimit?: boolean;
+    reviewFlag?: boolean;
+    bonusApplied?: boolean;
+    bonusMultiplier?: number;
+  }>;
   createRun(userId: string, trigger: RunTrigger): Promise<string>;
   finishRun(
     runId: string,
@@ -106,7 +146,8 @@ export interface RunOptions {
 /**
  * In-process per-account mutex: concurrent runs for the same account (for
  * example a manual Sync and the scheduled job) serialize so they cannot both
- * read the same watermark and award the same delta twice.
+ * read the same watermark and award the same delta twice. Across processes the
+ * work_ingestions unique key is the durable guarantee (spec §7.4).
  */
 const accountLocks = new Map<string, Promise<unknown>>();
 
@@ -127,6 +168,32 @@ async function withAccountLock<T>(key: string, fn: () => Promise<T>): Promise<T>
   }
 }
 
+/**
+ * Build the durable provider-item identity (spec §7.4).
+ *  - Event sources: stable provider ids from the evidence (e.g. Khan sessions).
+ *  - Aggregate-only sources: the consumed watermark delta (day + counter).
+ * Scoped by account, work type and provider at the work_ingestions unique key.
+ */
+export function buildIngestionKey(provider: string, item: WorkTypeObservation): string {
+  const ev = (item.evidence ?? {}) as Record<string, unknown>;
+  const sessions = ev.sessions;
+  if (Array.isArray(sessions) && sessions.length > 0) {
+    const ids = sessions
+      .map((s) => (s && typeof s === 'object' ? (s as { id?: unknown }).id : undefined))
+      .filter((v): v is string | number => typeof v === 'string' || typeof v === 'number')
+      .map(String)
+      .sort();
+    if (ids.length > 0) return `events:${ids.join(',')}`;
+  }
+  for (const field of ['eventId', 'event_id', 'sessionId', 'session_id', 'itemId', 'item_id', 'id']) {
+    const value = ev[field];
+    if (typeof value === 'string' && value.length > 0) return `event:${value}`;
+  }
+  // Aggregate-only provider: a consumed delta is identified by its resulting
+  // watermark position for the provider day.
+  return `watermark:${provider}:${item.nextWatermark.syncedDay}:${item.nextWatermark.lastCounter}`;
+}
+
 export async function runAutoCheck(
   userId: string,
   trigger: RunTrigger,
@@ -135,6 +202,8 @@ export async function runAutoCheck(
 ): Promise<RunResult> {
   const runId = await deps.createRun(userId, trigger);
   const timezone = await deps.getTimezone();
+  const now = new Date();
+  const workDate = householdDateString(now, timezone);
   const workTypes = (await deps.getWorkTypes()).filter((w) => w.automation_key);
   const allAccounts = await deps.getAccounts(userId);
   const accounts = options.accountId
@@ -147,7 +216,7 @@ export async function runAutoCheck(
   if (options.accountId && accounts.length === 0) {
     const runError = 'Account not found or inactive for this user';
     await deps.finishRun(runId, 'FAILED', { accounts: [] }, 0, runError);
-    return { runId, status: 'FAILED', creditsAwarded: 0, accounts: [], error: runError };
+    return { runId, status: 'FAILED', creditsAwarded: 0, accounts: [], newItems: 0, creditedItems: 0, reviewItems: 0, zeroCreditItems: 0, error: runError };
   }
 
   // Providers that have active automated work types but no linked account.
@@ -216,6 +285,10 @@ export async function runAutoCheck(
         const result = await adapter.checkAccount(context);
         let accountCredits = 0;
         let accountUnits = 0;
+        let newItems = 0;
+        let creditedItems = 0;
+        let reviewItems = 0;
+        let zeroCreditItems = 0;
         const work: NonNullable<AccountSummary['work']> = [];
 
         for (const item of result.items) {
@@ -223,16 +296,48 @@ export async function runAutoCheck(
           const wt = matchingWorkTypes.find((w) => w.id === item.workTypeId);
           if (!wt) continue;
 
-          const computed = await deps.computeCredits(wt.id, userId, item.units);
+          const computed = await deps.computeCredits(wt.id, userId, item.units, { workDate });
           const bonusApplied = computed.bonusApplied ?? false;
           const bonusMultiplier = computed.bonusMultiplier ?? 1;
-          await deps.insertSubmission({
+          const fullCredits = computed.fullCredits ?? computed.credits;
+          const reviewFlag = computed.reviewFlag ?? false;
+
+          // Routing (spec §7.2):
+          //  - hard_cap over remaining -> zero-credit Auto-credited item
+          //  - soft_review over threshold -> Pending even if auto_approve
+          //  - auto_approve -> approved + ledger; otherwise Pending review
+          let status: 'PENDING' | 'APPROVED';
+          let creditsAwarded: number | null;
+          let zeroCreditReason: string | undefined;
+          if (computed.overLimit) {
+            status = 'APPROVED';
+            creditsAwarded = 0;
+            zeroCreditReason = 'Daily limit reached — no credits added';
+          } else if (reviewFlag) {
+            status = 'PENDING';
+            creditsAwarded = null;
+          } else if (wt.auto_approve) {
+            status = 'APPROVED';
+            creditsAwarded = computed.credits;
+          } else {
+            status = 'PENDING';
+            creditsAwarded = null;
+          }
+
+          const identityKey = buildIngestionKey(account.provider, item);
+          const ingested = await deps.ingestSubmission({
             workTypeId: wt.id,
             userId,
             accountId: account.id,
+            provider: account.provider,
             units: item.units,
-            credits: computed.credits,
-            autoApprove: wt.auto_approve,
+            creditsCalculated: fullCredits,
+            creditsAwarded,
+            status,
+            reviewFlag: reviewFlag && status === 'PENDING',
+            workDate,
+            identityKey,
+            nextWatermark: item.nextWatermark,
             evidence: {
               provider: account.provider,
               accountId: account.id,
@@ -242,19 +347,33 @@ export async function runAutoCheck(
               ...(bonusApplied
                 ? { bonus_applied: true, bonus_multiplier: bonusMultiplier }
                 : {}),
+              ...(zeroCreditReason ? { zero_credit_reason: zeroCreditReason } : {}),
+              ...(reviewFlag ? { review_reason: 'Above the review threshold for this work type' } : {}),
             },
           });
-          await deps.upsertWatermark(wt.id, account.id, item.nextWatermark);
+          // A duplicate identity is a no-op: no submission, no ledger, no summary.
+          if (!ingested.inserted) continue;
 
-          accountCredits += computed.credits;
+          newItems += 1;
+          if (status === 'APPROVED' && (creditsAwarded ?? 0) > 0) creditedItems += 1;
+          else if (status === 'APPROVED') zeroCreditItems += 1;
+          else reviewItems += 1;
+
+          accountCredits += creditsAwarded ?? 0;
           accountUnits += item.units;
           work.push({
             name: wt.name,
             units: item.units,
-            credits: computed.credits,
+            credits: creditsAwarded ?? 0,
+            status,
+            reviewFlag: reviewFlag && status === 'PENDING',
+            creditsCalculated: fullCredits,
+            ...(zeroCreditReason ? { zeroCreditReason } : {}),
             attributes: {
               ...(item.attributes ?? {}),
               ...(bonusApplied ? { bonus: `early-bird bonus ${bonusMultiplier}× applied` } : {}),
+              ...(zeroCreditReason ? { note: zeroCreditReason } : {}),
+              ...(reviewFlag && status === 'PENDING' ? { note: 'sent to parent review' } : {}),
             },
           });
         }
@@ -271,6 +390,10 @@ export async function runAutoCheck(
           status: 'ok',
           credits: accountCredits,
           units: accountUnits,
+          newItems,
+          creditedItems,
+          reviewItems,
+          zeroCreditItems,
           ...(result.attributes ? { attributes: result.attributes } : {}),
           ...(work.length ? { work } : {}),
         };
@@ -324,6 +447,13 @@ export async function runAutoCheck(
     status = 'SUCCESS';
   }
 
+  const totals = {
+    newItems: summaries.reduce((sum, s) => sum + (s.newItems ?? 0), 0),
+    creditedItems: summaries.reduce((sum, s) => sum + (s.creditedItems ?? 0), 0),
+    reviewItems: summaries.reduce((sum, s) => sum + (s.reviewItems ?? 0), 0),
+    zeroCreditItems: summaries.reduce((sum, s) => sum + (s.zeroCreditItems ?? 0), 0),
+  };
+
   await deps.finishRun(runId, status, { accounts: summaries }, totalCredits, runError);
 
   return {
@@ -331,47 +461,99 @@ export async function runAutoCheck(
     status,
     creditsAwarded: totalCredits,
     accounts: summaries,
+    ...totals,
     ...(runError ? { error: runError } : {}),
   };
 }
 
-async function defaultInsertSubmission(input: {
-  workTypeId: string;
-  userId: string;
-  accountId: string;
-  units: number;
-  credits: number;
-  autoApprove: boolean;
-  evidence: Record<string, unknown>;
-}): Promise<void> {
-  const status = input.autoApprove ? 'APPROVED' : 'PENDING';
-  const bonusApplied = input.evidence.bonus_applied === true;
-  const bonusMultiplier = typeof input.evidence.bonus_multiplier === 'number' ? input.evidence.bonus_multiplier : 1;
-  const sub = await query<{ id: string }>(
-    `INSERT INTO work_submissions
-       (user_id, user_account_id, work_type_id, units_claimed, credits_calculated, source, status, evidence_json)
-     VALUES ($1, $2, $3, $4, $5, 'AUTO_SCRIPT', $6, $7)
-     RETURNING id`,
-    [
-      input.userId,
-      input.accountId,
-      input.workTypeId,
-      input.units,
-      input.credits,
-      status,
-      JSON.stringify(input.evidence),
-    ]
-  );
-  if (input.autoApprove) {
-    await appendLedger({
-      userId: input.userId,
-      delta: input.credits,
-      reason:
-        bonusApplied
-          ? `Auto-approved: work type ${input.workTypeId} (bonus ${bonusMultiplier}×)`
-          : `Auto-approved: work type ${input.workTypeId}`,
-      submissionId: sub.rows[0].id,
-    });
+/**
+ * Transactional ingestion: the unique ingestion identity, submission row,
+ * optional ledger entry and advanced watermark commit together. If any step
+ * fails nothing is committed, so the watermark does not advance and the next
+ * run retries the same item (spec §7.4).
+ */
+async function defaultIngestSubmission(input: IngestInput): Promise<IngestResult> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const ing = await client.query<{ id: string }>(
+      `INSERT INTO work_ingestions (user_id, user_account_id, work_type_id, provider, identity_key)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (user_account_id, work_type_id, provider, identity_key) DO NOTHING
+       RETURNING id`,
+      [input.userId, input.accountId, input.workTypeId, input.provider, input.identityKey]
+    );
+    if (!ing.rows[0]) {
+      await client.query('ROLLBACK');
+      return { inserted: false };
+    }
+
+    const bonusApplied = input.evidence.bonus_applied === true;
+    const bonusMultiplier =
+      typeof input.evidence.bonus_multiplier === 'number' ? input.evidence.bonus_multiplier : 1;
+    const sub = await client.query<{ id: string }>(
+      `INSERT INTO work_submissions
+         (user_id, user_account_id, work_type_id, units_claimed, credits_calculated,
+          credits_awarded, source, status, evidence_json, work_date, review_flag)
+       VALUES ($1, $2, $3, $4, $5, $6, 'AUTO_SCRIPT', $7, $8, $9::date, $10)
+       RETURNING id`,
+      [
+        input.userId,
+        input.accountId,
+        input.workTypeId,
+        input.units,
+        input.creditsCalculated,
+        input.creditsAwarded,
+        input.status,
+        JSON.stringify(input.evidence),
+        input.workDate,
+        input.reviewFlag,
+      ]
+    );
+    const submissionId = sub.rows[0].id;
+    await client.query(`UPDATE work_ingestions SET submission_id = $1 WHERE id = $2`, [
+      submissionId,
+      ing.rows[0].id,
+    ]);
+
+    if (input.status === 'APPROVED' && (input.creditsAwarded ?? 0) > 0) {
+      const reason = bonusApplied
+        ? `Auto-approved: work type ${input.workTypeId} (bonus ${bonusMultiplier}×)`
+        : `Auto-approved: work type ${input.workTypeId}`;
+      await appendLedgerWithClient(client, {
+        userId: input.userId,
+        delta: input.creditsAwarded as number,
+        reason,
+        submissionId,
+      });
+    }
+
+    await client.query(
+      `INSERT INTO provider_watermarks
+         (work_type_id, user_account_id, last_synced_at, last_counter, synced_day, updated_at)
+       VALUES ($1, $2, $3, $4, $5, now())
+       ON CONFLICT (work_type_id, user_account_id) DO UPDATE SET
+         last_synced_at = EXCLUDED.last_synced_at,
+         last_counter = EXCLUDED.last_counter,
+         synced_day = EXCLUDED.synced_day,
+         updated_at = now()`,
+      [
+        input.workTypeId,
+        input.accountId,
+        input.nextWatermark.lastSyncedAt,
+        input.nextWatermark.lastCounter,
+        input.nextWatermark.syncedDay,
+      ]
+    );
+
+    await client.query('COMMIT');
+    return { inserted: true, submissionId };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
 }
 
@@ -379,7 +561,7 @@ export const defaultRunnerDeps: RunnerDeps = {
   adapters: providerAdapters,
   async getWorkTypes(): Promise<WorkTypeConfig[]> {
     return many<WorkTypeConfig>(
-      `SELECT id, name, automation_key, credit_per_unit, daily_cap_units, auto_approve, verification_mode
+      `SELECT id, name, automation_key, credit_per_unit, daily_cap_units, cap_mode, auto_approve, verification_mode
        FROM work_types
        WHERE is_active = true AND automation_key IS NOT NULL
        ORDER BY automation_key`
@@ -408,28 +590,17 @@ export const defaultRunnerDeps: RunnerDeps = {
       syncedDay: normalizeDateOnly(row.synced_day),
     };
   },
-  async upsertWatermark(workTypeId: string, accountId: string, watermark: WatermarkState): Promise<void> {
-    await query(
-      `INSERT INTO provider_watermarks
-         (work_type_id, user_account_id, last_synced_at, last_counter, synced_day, updated_at)
-       VALUES ($1, $2, $3, $4, $5, now())
-       ON CONFLICT (work_type_id, user_account_id) DO UPDATE SET
-         last_synced_at = EXCLUDED.last_synced_at,
-         last_counter = EXCLUDED.last_counter,
-         synced_day = EXCLUDED.synced_day,
-         updated_at = now()`,
-      [workTypeId, accountId, watermark.lastSyncedAt, watermark.lastCounter, watermark.syncedDay]
-    );
-  },
-  insertSubmission: defaultInsertSubmission,
+  ingestSubmission: defaultIngestSubmission,
   async computeCredits(
     workTypeId: string,
     userId: string,
     units: number,
-    now?: Date
-  ): Promise<{ credits: number; capped: boolean; bonusApplied?: boolean; bonusMultiplier?: number }> {
+    options?: { workDate?: string }
+  ) {
     const settings = await getSettings();
-    return computeCredits(workTypeId, userId, units, now, settings.timezone);
+    return computeCredits(workTypeId, userId, units, new Date(), settings.timezone, {
+      workDate: options?.workDate,
+    });
   },
   async createRun(userId: string, trigger: RunTrigger): Promise<string> {
     const res = await query<{ id: string }>(

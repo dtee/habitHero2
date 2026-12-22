@@ -39,6 +39,12 @@ psql "$DATABASE_URL" -f server/src/db/migrations/007-lichess-minutes-puzzles.sql
 # Existing database: apply the early-bird bonus migration once
 psql "$DATABASE_URL" -f server/src/db/migrations/008-early-bird-bonus.sql
 
+# Existing database: apply the work submission / cap mode migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/009-work-submission-spec.sql
+
+# Existing database: apply the manual idempotency + force-block history migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/010-idempotency-force-history.sql
+
 # Seed initial data (work types, packages, whitelist)
 npx tsx server/src/db/seed.ts
 
@@ -92,7 +98,7 @@ login using OpenID Connect Authorization Code Flow with PKCE (`S256`):
 6. `POST /auth/logout` destroys the local session and clears the cookie.
 
 Integration credentials (AdGuard, OPNsense, Browserless) are stored in the `settings` table, editable via `/admin/settings` — not in env files.
-Per-user external accounts are stored in `user_accounts` and editable via `/admin/users` (admins manage any user) and the **Linked Accounts** page at `/accounts` (every signed-in user manages their own). The provider field is a dropdown limited to providers with a crawler adapter. A user may link multiple accounts per provider (multiple Keybr profiles, multiple Khan Academy accounts, multiple Lichess usernames). Each account has its own watermark. Per-account **Sync** collects today's work, awards credits for that account, and shows the site's collected attributes; "Check My Work" loops over all active accounts of the signed-in user and reports each result separately. Active linked accounts are also synced automatically every 2 hours between 07:00 and 23:00 (household timezone from settings, read at server startup).
+Per-user external accounts are stored in `user_accounts` and editable via `/admin/users` (admins manage any user) and the **Linked Accounts** page at `/accounts` (every signed-in user manages their own). The provider field is a dropdown limited to providers with a crawler adapter. A user may link multiple accounts per provider (multiple Keybr profiles, multiple Khan Academy accounts, multiple Lichess usernames). Each account has its own watermark. Per-account **Sync** collects today's work, awards credits for that account, and shows the site's collected attributes; "Check My Work" loops over all active accounts of the signed-in user and reports each result separately (credited, sent for review, zero-credit, no activity, or per-source error). Credits → Earn also shows each automated source's **Last synced** time, which only advances after a successful sync. Repeated or concurrent checks are deduplicated per provider item, so already-ingested, rejected or cancelled activity never reappears. Active linked accounts are also synced automatically every 2 hours between 07:00 and 23:00 (household timezone from settings, read at server startup).
 
 - **Keybr**: add the profile URL (public page).
 - **Khan Academy**: add a username/profile URL for reference plus that account's session cookies JSON. Cookies are encrypted at rest and never returned by the API; refresh them in `/admin/users` when the check reports an expired session.
@@ -121,8 +127,19 @@ See `specs/credit-economy.md` for the full table. Summary:
 - 1 credit = 1 minute of internet
 - Daily earning ceiling ~112 credits (~1.9h internet)
 - Work types can carry an **early-bird bonus** (time window + credit multiplier, e.g. Khan fractions 2× before 11 AM), configured in Admin → Work & Credit Rules. The daily cap still counts units, so bonuses never inflate the daily limit.
+- Work types carry a **cap mode** (Admin → Work & Credit Rules):
+  - `hard_cap` — required daily unit limit; a submission above the remaining limit is rejected (never silently clamped).
+  - `uncapped` — no daily limit ("No daily limit").
+  - `soft_review` — never blocks; items above the review threshold are credited in full and routed to Pending parent review, even for auto-approve sources.
+- Caps count **units, not credits**. Pending items count; rejected/cancelled items release units; an **Adjusted** item keeps its consumed units and only changes awarded credits/ledger. Calculated and awarded credits are stored separately.
 - Fixed blocks (Morning/Afternoon/Evening) at bulk discount vs flexible chunks
 - No stacking; unused minutes not refunded; indefinite rollover
+
+## Work Submissions & Calendar
+
+Manual work ("Log work") and automated sources share one unified work line item on Home, Credits → Earn, the parent approval queue and the shared **`/calendar`** route. Manual logging is idempotent per form opening, supports whole-number quantities, and can optionally be backdated when `backdating.enabled_days` is set above 0 (off by default). Parents approve at the calculated amount, or adjust/reject with a required note; users can edit or cancel their own Pending manual items and resubmit Rejected ones.
+
+`/calendar` works for both roles with **Day**, **3–4 Days**, **Week** (Monday–Sunday) and **Month** views; the chosen view is remembered per viewer in the browser. Users see only their own data; parents can view All users or one selected user. Week shows Earn, Burn and per-user Streak; Month shows earned-credit density, unlocked and parent-blocked markers with a legend and accessible labels. The selected-day detail lists the unified line items, credits by work type, redemptions, emergency unblocks and parent adjustments. See `specs/spec.md` §7–§8 for the full contract.
 
 ## Enforcement Flow
 

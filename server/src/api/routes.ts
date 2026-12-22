@@ -4,7 +4,15 @@
  */
 import express from 'express';
 import { requireAuth, requireAdmin } from '../services/auth.js';
-import { getBalance, getLifetime, appendLedger, computeCredits } from '../services/credit.js';
+import {
+  getBalance,
+  getLifetime,
+  appendLedger,
+  computeCredits,
+  resolveManualWorkDate,
+  householdDateString,
+  parseBackdatingDays,
+} from '../services/credit.js';
 import { query, one, many } from '../db/pool.js';
 import { AdGuardClient } from '../services/adguard.js';
 import { OpnsenseClient } from '../services/opnsense.js';
@@ -34,6 +42,15 @@ import {
 import { checkDevices } from '../services/deviceCheck.js';
 import { syncMacsFromOpnsense } from '../services/opnsenseIdentitySync.js';
 import { syncDeviceStatesFromAdGuard } from '../services/deviceStateSync.js';
+import {
+  listRecentItems,
+  listPendingQueue,
+  listLineItemsForDay,
+  listLineItemsInRange,
+  getWorkItemById,
+  getHouseholdTimezone,
+} from '../services/workItems.js';
+import { getCalendarData, CalendarScopeError } from '../services/calendar.js';
 
 const router = express.Router();
 
@@ -71,6 +88,56 @@ function wrap(...fns: Handler[]) {
     step();
   };
   return chain;
+}
+
+// Force-block history for the Calendar Month "parent-blocked" marker (§8.3).
+type ForceBlockScope = 'USER' | 'DEVICE' | 'GROUP';
+async function openForceBlockIntervals(
+  scope: ForceBlockScope,
+  targetId: string,
+  actorId: string
+): Promise<void> {
+  let userIds: string[] = [];
+  if (scope === 'USER') {
+    userIds = [targetId];
+  } else if (scope === 'DEVICE') {
+    const rows = await many<{ user_id: string | null }>(
+      `SELECT user_id FROM devices WHERE id = $1`,
+      [targetId]
+    );
+    userIds = rows.map((r) => r.user_id).filter((v): v is string => Boolean(v));
+  } else {
+    const rows = await many<{ user_id: string | null }>(
+      `SELECT DISTINCT user_id FROM devices WHERE group_id = $1 AND user_id IS NOT NULL`,
+      [targetId]
+    );
+    userIds = rows.map((r) => r.user_id).filter((v): v is string => Boolean(v));
+  }
+  for (const userId of userIds) {
+    // Avoid duplicate open intervals for the same target/user.
+    const existing = await one<{ id: string }>(
+      `SELECT id FROM force_block_intervals
+       WHERE user_id = $1 AND scope = $2 AND target_id = $3 AND ended_at IS NULL
+       LIMIT 1`,
+      [userId, scope, targetId]
+    );
+    if (!existing) {
+      await query(
+        `INSERT INTO force_block_intervals (user_id, scope, target_id, started_at, created_by)
+         VALUES ($1, $2, $3, now(), $4)`,
+        [userId, scope, targetId, actorId]
+      );
+    }
+  }
+}
+
+async function closeForceBlockIntervals(scope: ForceBlockScope, targetId: string): Promise<void> {
+  await query(
+    `UPDATE force_block_intervals
+     SET ended_at = now()
+     WHERE scope = $1 AND target_id = $2 AND ended_at IS NULL`,
+    [scope, targetId]
+  );
 }
 
 // ---------- Linked-account helpers shared by self-service and admin routes ----------
@@ -230,21 +297,63 @@ router.get('/api/me', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
   const balance = await getBalance(user.id);
   const lifetime = await getLifetime(user.id);
+  const timezone = await getHouseholdTimezone();
+  const today = householdDateString(new Date(), timezone);
 
-  // Earn-today strip: per work type, units used today vs cap, remaining credits
-  const strip = await many<{ name: string; unit_label: string; credit_per_unit: number; daily_cap_units: string | null; used_today: string }>(
-    `SELECT wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units,
-            COALESCE(SUM(ws.units_claimed) FILTER (WHERE ws.status IN ('APPROVED','PENDING')), 0) AS used_today
+  // Earn-today strip: per work type, units used today vs cap mode, remaining.
+  const strip = await many<{
+    id: string;
+    name: string;
+    unit_label: string;
+    credit_per_unit: number;
+    daily_cap_units: string | null;
+    cap_mode: string;
+    verification_mode: string;
+    auto_approve: boolean;
+    used_today: string;
+  }>(
+    `SELECT wt.id, wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units,
+            wt.cap_mode, wt.verification_mode, wt.auto_approve,
+            COALESCE(SUM(ws.units_claimed) FILTER (
+              WHERE ws.status IN ('PENDING','APPROVED')
+                AND NOT (ws.source = 'AUTO_SCRIPT' AND ws.credits_awarded = 0)
+            ), 0) AS used_today
      FROM work_types wt
      LEFT JOIN work_submissions ws
        ON ws.work_type_id = wt.id
       AND ws.user_id = $1
-      AND ws.submitted_at >= date_trunc('day', now() AT TIME ZONE (SELECT value FROM settings WHERE key = 'timezone'))
+      AND COALESCE(ws.work_date, (ws.submitted_at AT TIME ZONE $2)::date) = $3::date
      WHERE wt.is_active = true
-     GROUP BY wt.id, wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units
-     ORDER BY wt.credit_per_unit DESC`,
+     GROUP BY wt.id, wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units,
+              wt.cap_mode, wt.verification_mode, wt.auto_approve
+     ORDER BY wt.credit_per_unit DESC, wt.name`,
+    [user.id, timezone, today]
+  );
+  const backdateRow = await one<{ value: string }>(
+    `SELECT value FROM settings WHERE key = 'backdating.enabled_days'`
+  );
+  const backdateEnabledDays = parseBackdatingDays(backdateRow?.value);
+
+  const [recentItems, todayItems] = await Promise.all([
+    listRecentItems(user.id, timezone, 5, false),
+    listLineItemsForDay({ userId: user.id, date: today, timezone, includeSourceDetails: false }),
+  ]);
+  // Per-source "Last synced" (most recent successful sync = watermark advance).
+  const linkedRows = await many<{ provider: string; last_synced_at: Date | null }>(
+    `SELECT ua.provider, MAX(pw.last_synced_at) AS last_synced_at
+     FROM user_accounts ua
+     LEFT JOIN provider_watermarks pw ON pw.user_account_id = ua.id
+     WHERE ua.user_id = $1 AND ua.is_active = true
+       AND ua.provider IN ('keybr', 'khan_academy', 'lichess')
+     GROUP BY ua.provider
+     ORDER BY ua.provider`,
     [user.id]
   );
+  const providerLabel: Record<string, string> = {
+    keybr: 'Keybr',
+    khan_academy: 'Khan Academy',
+    lichess: 'Chess',
+  };
 
   // Active pass (redemption) + bypass, for the internet-status banner
   const pass = await one<{ starts_at: Date; ends_at: Date; package_name: string }>(
@@ -273,15 +382,40 @@ router.get('/api/me', wrap(requireAuth, async (req, res) => {
     user,
     balance,
     lifetime,
-    earnToday: strip.map((s) => ({
-      name: s.name,
-      unitLabel: s.unit_label,
-      creditPerUnit: s.credit_per_unit,
-      cap: s.daily_cap_units ? Number(s.daily_cap_units) : null,
-      usedToday: Number(s.used_today),
-      remainingCredits: s.daily_cap_units
-        ? Math.round(Math.max(0, Number(s.daily_cap_units) - Number(s.used_today)) * s.credit_per_unit)
-        : null,
+    timezone,
+    today,
+    backdating: { enabledDays: backdateEnabledDays },
+    earnToday: strip.map((s) => {
+      const mode = s.cap_mode;
+      const threshold = s.daily_cap_units !== null ? Number(s.daily_cap_units) : null;
+      const used = Number(s.used_today);
+      const cap = mode === 'uncapped' ? null : threshold;
+      const remainingUnits =
+        cap !== null ? Math.max(0, cap - used) : null;
+      return {
+        id: s.id,
+        name: s.name,
+        unitLabel: s.unit_label,
+        creditPerUnit: s.credit_per_unit,
+        capMode: mode,
+        verificationMode: s.verification_mode,
+        autoApprove: s.auto_approve,
+        cap,
+        reviewAfter: mode === 'soft_review' ? threshold : null,
+        usedToday: used,
+        remainingUnits,
+        remainingCredits:
+          mode === 'hard_cap' && remainingUnits !== null
+            ? Math.round(remainingUnits * s.credit_per_unit)
+            : null,
+      };
+    }),
+    recentItems,
+    todayItems,
+    linkedSources: linkedRows.map((r) => ({
+      provider: r.provider,
+      label: providerLabel[r.provider] ?? r.provider,
+      lastSyncedAt: r.last_synced_at ? new Date(r.last_synced_at).toISOString() : null,
     })),
     activePass: pass
       ? { packageName: pass.package_name, startsAt: pass.starts_at, endsAt: pass.ends_at }
@@ -293,32 +427,245 @@ router.get('/api/me', wrap(requireAuth, async (req, res) => {
 // ---------- Kid: manual submission ----------
 router.post('/api/submissions', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
-  const { workTypeId, units, note } = req.body ?? {};
-  if (!workTypeId || !units || Number(units) <= 0) {
-    return res.status(400).json({ error: 'workTypeId and positive units required' });
+  const { workTypeId, units, note, workDate, idempotencyKey } = req.body ?? {};
+  if (!workTypeId) return res.status(400).json({ error: 'Choose a work type' });
+  const quantity = Number(units);
+  if (!Number.isFinite(quantity) || !Number.isInteger(quantity) || quantity <= 0) {
+    return res.status(400).json({ error: 'Quantity must be a whole number greater than 0' });
   }
-  let result: { credits: number; capped: boolean; bonusApplied: boolean; bonusMultiplier: number };
+  const idem =
+    typeof idempotencyKey === 'string' && idempotencyKey.trim()
+      ? idempotencyKey.trim().slice(0, 200)
+      : null;
+  const timezone = await getHouseholdTimezone();
+
+  // A retry of the same submission returns the original item (idempotent).
+  if (idem) {
+    const existing = await one<{ id: string }>(
+      `SELECT id FROM work_submissions WHERE user_id = $1 AND idempotency_key = $2`,
+      [user.id, idem]
+    );
+    if (existing) {
+      const item = await getWorkItemById(existing.id, timezone, { userId: user.id });
+      return res.json({
+        submissionId: existing.id,
+        duplicate: true,
+        credits: item?.creditsCalculated ?? 0,
+        item,
+      });
+    }
+  }
+
+  let resolved: { workDate: string; timezone: string };
   try {
-    result = await computeCredits(workTypeId, user.id, Number(units));
+    resolved = await resolveManualWorkDate(workDate);
   } catch (err) {
-    // Invalid or inactive work type. Express 4 does NOT catch async throws,
-    // so an unhandled rejection here used to kill the whole server process.
-    // Return a 4xx instead.
+    return res.status(400).json({ error: (err as Error).message });
+  }
+
+  const wt = await one<{
+    id: string;
+    name: string;
+    unit_label: string;
+    verification_mode: string;
+    is_active: boolean;
+  }>(
+    `SELECT id, name, unit_label, verification_mode, is_active FROM work_types WHERE id = $1`,
+    [workTypeId]
+  );
+  if (!wt || !wt.is_active) {
+    return res.status(400).json({ error: 'This work type is no longer available' });
+  }
+  if (wt.verification_mode !== 'MANUAL' && wt.verification_mode !== 'HYBRID') {
+    return res.status(400).json({ error: 'This work type is verified automatically and cannot be logged manually' });
+  }
+
+  let result;
+  try {
+    result = await computeCredits(workTypeId, user.id, quantity, new Date(), resolved.timezone, {
+      workDate: resolved.workDate,
+    });
+  } catch (err) {
     return res.status(400).json({ error: 'invalid or inactive work type', detail: (err as Error).message });
   }
-  const sub = await query<{ id: string }>(
-    `INSERT INTO work_submissions (user_id, work_type_id, units_claimed, credits_calculated, source, status, notes)
-     VALUES ($1, $2, $3, $4, 'MANUAL', 'PENDING', $5)
-     RETURNING id`,
-    [user.id, workTypeId, Number(units), result.credits, note ?? null]
+  if (result.overLimit) {
+    return res.status(409).json({
+      error: `Daily limit reached — only ${result.remaining} ${wt.unit_label}${result.remaining === 1 ? '' : 's'} left today`,
+      code: 'CAP_REACHED',
+      remaining: result.remaining,
+      cap: result.cap,
+      usedToday: result.usedToday,
+    });
+  }
+
+  try {
+    const sub = await query<{ id: string }>(
+      `INSERT INTO work_submissions
+         (user_id, work_type_id, units_claimed, credits_calculated, source, status, notes,
+          work_date, review_flag, idempotency_key)
+       VALUES ($1, $2, $3, $4, 'MANUAL', 'PENDING', $5, $6::date, $7, $8)
+       RETURNING id`,
+      [
+        user.id,
+        workTypeId,
+        quantity,
+        result.credits,
+        note ? String(note) : null,
+        resolved.workDate,
+        result.reviewFlag,
+        idem,
+      ]
+    );
+    const item = await getWorkItemById(sub.rows[0].id, resolved.timezone, { userId: user.id });
+    res.json({
+      submissionId: sub.rows[0].id,
+      duplicate: false,
+      credits: result.credits,
+      reviewFlag: result.reviewFlag,
+      bonusApplied: result.bonusApplied,
+      bonusMultiplier: result.bonusMultiplier,
+      item,
+    });
+  } catch (err) {
+    // Concurrent retry with the same idempotency key: return the winner.
+    if (idem && (err as { code?: string }).code === '23505') {
+      const existing = await one<{ id: string }>(
+        `SELECT id FROM work_submissions WHERE user_id = $1 AND idempotency_key = $2`,
+        [user.id, idem]
+      );
+      if (existing) {
+        const item = await getWorkItemById(existing.id, resolved.timezone, { userId: user.id });
+        return res.json({
+          submissionId: existing.id,
+          duplicate: true,
+          credits: item?.creditsCalculated ?? 0,
+          item,
+        });
+      }
+    }
+    throw err;
+  }
+}));
+
+// ---------- Kid: edit a Pending manual item ----------
+router.patch('/api/submissions/:id', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const { id } = req.params as { id: string };
+  const { units, note, workTypeId, workDate } = req.body ?? {};
+  const row = await one<{
+    id: string;
+    source: string;
+    status: string;
+    work_type_id: string;
+    units_claimed: string;
+    notes: string | null;
+    work_date: Date | string | null;
+    submitted_at: Date;
+  }>(
+    `SELECT id, source, status, work_type_id, units_claimed, notes, work_date, submitted_at
+     FROM work_submissions WHERE id = $1 AND user_id = $2`,
+    [id, user.id]
   );
-  res.json({
-    submissionId: sub.rows[0].id,
-    credits: result.credits,
-    capped: result.capped,
-    bonusApplied: result.bonusApplied,
-    bonusMultiplier: result.bonusMultiplier,
+  if (!row) return res.status(404).json({ error: 'Submission not found' });
+  if (row.source !== 'MANUAL') {
+    return res.status(403).json({ error: 'Automated items cannot be edited' });
+  }
+  if (row.status !== 'PENDING') {
+    return res.status(409).json({ error: 'This item has already been reviewed', status: row.status });
+  }
+
+  const nextWorkTypeId = workTypeId ?? row.work_type_id;
+  const wt = await one<{ id: string; unit_label: string; verification_mode: string; is_active: boolean }>(
+    `SELECT id, unit_label, verification_mode, is_active FROM work_types WHERE id = $1`,
+    [nextWorkTypeId]
+  );
+  if (!wt || !wt.is_active) {
+    return res.status(409).json({ error: 'This work type is no longer available; you can cancel this item instead' });
+  }
+  if (wt.verification_mode !== 'MANUAL' && wt.verification_mode !== 'HYBRID') {
+    return res.status(400).json({ error: 'This work type is verified automatically' });
+  }
+
+  const nextUnits = units !== undefined ? Number(units) : Number(row.units_claimed);
+  if (!Number.isFinite(nextUnits) || !Number.isInteger(nextUnits) || nextUnits <= 0) {
+    return res.status(400).json({ error: 'Quantity must be a whole number greater than 0' });
+  }
+
+  const timezone = await getHouseholdTimezone();
+  const rawWorkDate = row.work_date as unknown;
+  let effectiveWorkDate = rawWorkDate
+    ? rawWorkDate instanceof Date
+      ? rawWorkDate.toISOString().slice(0, 10)
+      : String(rawWorkDate).slice(0, 10)
+    : householdDateString(new Date(row.submitted_at), timezone);
+  if (workDate !== undefined && workDate !== null && workDate !== '') {
+    try {
+      effectiveWorkDate = (await resolveManualWorkDate(workDate)).workDate;
+    } catch (err) {
+      return res.status(400).json({ error: (err as Error).message });
+    }
+  }
+
+  const result = await computeCredits(nextWorkTypeId, user.id, nextUnits, new Date(), timezone, {
+    workDate: effectiveWorkDate,
+    excludeSubmissionId: id,
   });
+  if (result.overLimit) {
+    return res.status(409).json({
+      error: `Daily limit reached — only ${result.remaining} ${wt.unit_label}${result.remaining === 1 ? '' : 's'} left today`,
+      code: 'CAP_REACHED',
+      remaining: result.remaining,
+      cap: result.cap,
+      usedToday: result.usedToday,
+    });
+  }
+  const nextNote = note === undefined ? row.notes : note ? String(note) : null;
+  const updated = await query<{ id: string }>(
+    `UPDATE work_submissions
+     SET work_type_id = $1, units_claimed = $2, credits_calculated = $3,
+         notes = $4, work_date = $5::date, review_flag = $6
+     WHERE id = $7 AND user_id = $8 AND status = 'PENDING'
+     RETURNING id`,
+    [nextWorkTypeId, nextUnits, result.credits, nextNote, effectiveWorkDate, result.reviewFlag, id, user.id]
+  );
+  if (!updated.rows[0]) {
+    return res.status(409).json({ error: 'This item has already been reviewed' });
+  }
+  const item = await getWorkItemById(id, timezone, { userId: user.id });
+  res.json({ ok: true, item, credits: result.credits, reviewFlag: result.reviewFlag });
+}));
+
+// ---------- Kid: cancel a Pending manual item ----------
+router.post('/api/submissions/:id/cancel', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  const { id } = req.params as { id: string };
+  const { reason } = req.body ?? {};
+  const row = await one<{ id: string; source: string; status: string }>(
+    `SELECT id, source, status FROM work_submissions WHERE id = $1 AND user_id = $2`,
+    [id, user.id]
+  );
+  if (!row) return res.status(404).json({ error: 'Submission not found' });
+  if (row.source !== 'MANUAL') {
+    return res.status(403).json({ error: 'Automated items cannot be cancelled' });
+  }
+  if (row.status !== 'PENDING') {
+    return res.status(409).json({ error: 'This item has already been reviewed', status: row.status });
+  }
+  const updated = await query<{ id: string }>(
+    `UPDATE work_submissions
+     SET status = 'CANCELLED', cancelled_by = $1, cancellation_note = $2, reviewed_at = now()
+     WHERE id = $3 AND user_id = $1 AND status = 'PENDING'
+     RETURNING id`,
+    [user.id, reason ? String(reason) : null, id]
+  );
+  if (!updated.rows[0]) {
+    return res.status(409).json({ error: 'This item has already been reviewed' });
+  }
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'SUBMISSION_CANCELLED', $2, $3)`,
+    [user.id, id, JSON.stringify({ reason: reason ?? null })]
+  );
+  res.json({ ok: true });
 }));
 
 // ---------- Kid: auto-check trigger ----------
@@ -381,15 +728,15 @@ router.post('/api/accounts/:accountId/sync', wrap(requireAuth, async (req, res) 
 // ---------- Kid: history ----------
 router.get('/api/history', wrap(requireAuth, async (req, res) => {
   const user = (req.session as any).user;
-  const submissions = await many(
-    `SELECT ws.*, wt.name AS work_type_name
-     FROM work_submissions ws
-     JOIN work_types wt ON wt.id = ws.work_type_id
-     WHERE ws.user_id = $1
-     ORDER BY ws.submitted_at DESC
-     LIMIT 50`,
-    [user.id]
-  );
+  const timezone = await getHouseholdTimezone();
+  // Unified line items without parent-only raw provider details.
+  const items = await listLineItemsInRange({
+    userId: user.id,
+    from: '1970-01-01',
+    to: '2999-12-31',
+    timezone,
+    includeSourceDetails: false,
+  });
   const redemptions = await many(
     `SELECT r.*, ap.name AS package_name
      FROM access_redemptions r
@@ -409,7 +756,27 @@ router.get('/api/history', wrap(requireAuth, async (req, res) => {
      LIMIT 50`,
     [user.id]
   );
-  res.json({ submissions, redemptions, ledger });
+  res.json({ items, submissions: items, redemptions, ledger });
+}));
+
+// ---------- Shared Calendar (spec §8: role-scoped, multi-range) ----------
+router.get('/api/calendar', wrap(requireAuth, async (req, res) => {
+  const user = (req.session as any).user;
+  try {
+    const data = await getCalendarData({
+      viewer: { id: user.id, role: user.role === 'admin' ? 'admin' : 'user' },
+      viewingUserId: typeof req.query.userId === 'string' ? req.query.userId : undefined,
+      view: req.query.view,
+      date: req.query.date,
+      days: req.query.days,
+    });
+    res.json(data);
+  } catch (err) {
+    if (err instanceof CalendarScopeError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    throw err;
+  }
 }));
 
 // ---------- Kid: packages + redeem ----------
@@ -542,63 +909,101 @@ router.post('/api/redemptions', wrap(requireAuth, async (req, res) => {
 
 // ---------- Admin: approval queue ----------
 router.get('/api/admin/submissions', wrap(requireAdmin, async (req, res) => {
-  const subs = await many(
-    `SELECT ws.*, wt.name AS work_type_name, u.display_name AS user_name
-     FROM work_submissions ws
-     JOIN work_types wt ON wt.id = ws.work_type_id
-     JOIN users u ON u.id = ws.user_id
-     WHERE ws.status = 'PENDING'
-     ORDER BY ws.submitted_at`
-  );
-  res.json({ submissions: subs });
+  const timezone = await getHouseholdTimezone();
+  const items = await listPendingQueue(timezone);
+  res.json({ submissions: items, items });
 }));
 
 router.post('/api/admin/submissions/:id/approve', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { id } = req.params as { id: string };
-  const { creditsOverride } = req.body ?? {};
-  const sub = await one<{ id: string; user_id: string; work_type_id: string; credits_calculated: number; units_claimed: string }>(
-    `SELECT id, user_id, work_type_id, credits_calculated, units_claimed FROM work_submissions WHERE id = $1 AND status = 'PENDING'`,
+  const { creditsOverride, awardedCredits, note, reviewNote } = req.body ?? {};
+  const sub = await one<{
+    id: string;
+    user_id: string;
+    credits_calculated: number;
+    status: string;
+  }>(
+    `SELECT id, user_id, credits_calculated, status FROM work_submissions WHERE id = $1 AND status = 'PENDING'`,
     [id]
   );
   if (!sub) return res.status(404).json({ error: 'submission not found or not pending' });
 
-  const credits = creditsOverride ?? sub.credits_calculated;
-  await query(
-    `UPDATE work_submissions SET status = 'APPROVED', reviewed_by = $1, reviewed_at = now(),
-     credits_calculated = $2, review_note = $3 WHERE id = $4`,
-    [admin.id, credits, creditsOverride ? 'credit overridden by admin' : null, id]
+  // Straight approval keeps the calculated amount. A different awarded amount
+  // is an "Adjust credits & approve" and requires a parent note (spec §7.5).
+  const rawAward = awardedCredits ?? creditsOverride;
+  let awarded = Number(sub.credits_calculated);
+  let noteText: string | null = note ?? reviewNote ?? null;
+  if (rawAward !== undefined && rawAward !== null && rawAward !== '') {
+    const parsed = Number(rawAward);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+      return res.status(400).json({ error: 'Awarded credits must be a non-negative whole number' });
+    }
+    awarded = parsed;
+  }
+  if (noteText !== null) noteText = String(noteText).trim() || null;
+  if (awarded !== Number(sub.credits_calculated) && !noteText) {
+    return res.status(400).json({ error: 'A parent note is required when changing the awarded credits' });
+  }
+
+  const updated = await query<{ id: string }>(
+    `UPDATE work_submissions
+     SET status = 'APPROVED', credits_awarded = $2, reviewed_by = $3, reviewed_at = now(),
+         review_note = $4
+     WHERE id = $1 AND status = 'PENDING'
+     RETURNING id`,
+    [id, awarded, admin.id, noteText]
   );
-  await appendLedger({
-    userId: sub.user_id,
-    delta: credits,
-    reason: `Approved submission ${id}`,
-    submissionId: id,
-    createdBy: admin.id,
-  });
+  if (!updated.rows[0]) {
+    return res.status(409).json({ error: 'This item has already been reviewed' });
+  }
+  if (awarded > 0) {
+    await appendLedger({
+      userId: sub.user_id,
+      delta: awarded,
+      reason:
+        awarded !== Number(sub.credits_calculated)
+          ? `Adjusted and approved submission ${id}`
+          : `Approved submission ${id}`,
+      submissionId: id,
+      createdBy: admin.id,
+    });
+  }
+  const displayStatus = awarded !== Number(sub.credits_calculated) ? 'Adjusted' : 'Approved';
   await query(
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'SUBMISSION_APPROVED', $2, $3)`,
-    [admin.id, id, JSON.stringify({ credits })]
+    [admin.id, id, JSON.stringify({ calculated: sub.credits_calculated, awarded, status: displayStatus })]
   );
-  res.json({ ok: true, credits });
+  res.json({ ok: true, credits: awarded, status: displayStatus });
 }));
 
 router.post('/api/admin/submissions/:id/reject', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { id } = req.params as { id: string };
-  const { reason } = req.body ?? {};
+  const { reason, note, reviewNote } = req.body ?? {};
+  const noteText = String(note ?? reason ?? reviewNote ?? '').trim();
+  if (!noteText) {
+    return res.status(400).json({ error: 'A parent note is required to reject an item' });
+  }
   const sub = await one<{ id: string }>(
     `SELECT id FROM work_submissions WHERE id = $1 AND status = 'PENDING'`,
     [id]
   );
   if (!sub) return res.status(404).json({ error: 'submission not found or not pending' });
-  await query(
-    `UPDATE work_submissions SET status = 'REJECTED', reviewed_by = $1, reviewed_at = now(), review_note = $2 WHERE id = $3`,
-    [admin.id, reason ?? null, id]
+  const updated = await query<{ id: string }>(
+    `UPDATE work_submissions
+     SET status = 'REJECTED', credits_awarded = NULL, reviewed_by = $1, reviewed_at = now(),
+         review_note = $2
+     WHERE id = $3 AND status = 'PENDING'
+     RETURNING id`,
+    [admin.id, noteText, id]
   );
+  if (!updated.rows[0]) {
+    return res.status(409).json({ error: 'This item has already been reviewed' });
+  }
   await query(
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'SUBMISSION_REJECTED', $2, $3)`,
-    [admin.id, id, JSON.stringify({ reason })]
+    [admin.id, id, JSON.stringify({ reason: noteText })]
   );
   res.json({ ok: true });
 }));
@@ -704,6 +1109,7 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
   let bypass;
   if (targetType === 'group') {
     await query(`UPDATE device_groups SET force_blackout = false WHERE id = $1`, [targetId]);
+    await closeForceBlockIntervals('GROUP', targetId);
     bypass = await query<{ id: string }>(
       `INSERT INTO manual_bypass (group_id, requested_by, reason, starts_at, ends_at, status)
        VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
@@ -711,6 +1117,7 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
     );
   } else if (targetType === 'user') {
     await query(`UPDATE users SET force_blackout = false WHERE id = $1`, [targetId]);
+    await closeForceBlockIntervals('USER', targetId);
     bypass = await query<{ id: string }>(
       `INSERT INTO manual_bypass (user_id, requested_by, reason, starts_at, ends_at, status)
        VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
@@ -718,6 +1125,7 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
     );
   } else {
     await query(`UPDATE devices SET force_blackout = false, updated_at = now() WHERE id = $1`, [targetId]);
+    await closeForceBlockIntervals('DEVICE', targetId);
     bypass = await query<{ id: string }>(
       `INSERT INTO manual_bypass (device_id, requested_by, reason, starts_at, ends_at, status)
        VALUES ($1, $2, $3, now(), $4, 'ACTIVE') RETURNING id`,
@@ -802,6 +1210,10 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
     if (groups.length === 0) return res.status(500).json({ error: 'no device groups configured' });
     // No target: apply to ALL groups (household-wide kill-switch)
     await query(`UPDATE device_groups SET force_blackout = $1`, [on]);
+    for (const g of groups) {
+      if (on) await openForceBlockIntervals('GROUP', g.id, admin.id);
+      else await closeForceBlockIntervals('GROUP', g.id);
+    }
     await query(
       `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', 'all', $2)`,
       [admin.id, JSON.stringify({ enabled: on })]
@@ -814,6 +1226,8 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
     const g = await one<{ id: string; name: string }>(`SELECT id, name FROM device_groups WHERE id = $1`, [groupId]);
     if (!g) return res.status(404).json({ error: 'group not found' });
     await query(`UPDATE device_groups SET force_blackout = $1 WHERE id = $2`, [on, g.id]);
+    if (on) await openForceBlockIntervals('GROUP', g.id, admin.id);
+    else await closeForceBlockIntervals('GROUP', g.id);
     await query(
       `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
       [admin.id, g.id, JSON.stringify({ enabled: on, targetType: 'group', groupName: g.name })]
@@ -829,6 +1243,8 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
     );
     if (!u) return res.status(404).json({ error: 'user not found' });
     await query(`UPDATE users SET force_blackout = $1 WHERE id = $2`, [on, u.id]);
+    if (on) await openForceBlockIntervals('USER', u.id, admin.id);
+    else await closeForceBlockIntervals('USER', u.id);
     await query(
       `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
       [admin.id, u.id, JSON.stringify({ enabled: on, targetType: 'user', userName: u.display_name })]
@@ -840,6 +1256,8 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
   const d = await one<{ id: string; name: string }>(`SELECT id, name FROM devices WHERE id = $1`, [deviceId]);
   if (!d) return res.status(404).json({ error: 'device not found' });
   await query(`UPDATE devices SET force_blackout = $1, updated_at = now() WHERE id = $2`, [on, d.id]);
+  if (on) await openForceBlockIntervals('DEVICE', d.id, admin.id);
+  else await closeForceBlockIntervals('DEVICE', d.id);
   await query(
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
     [admin.id, d.id, JSON.stringify({ enabled: on, targetType: 'device', deviceName: d.name })]
@@ -879,7 +1297,7 @@ router.get('/api/admin/work-types', wrap(requireAdmin, async (_req, res) => {
 }));
 
 router.post('/api/admin/work-types', wrap(requireAdmin, async (req, res) => {
-  const { name, unitLabel, creditPerUnit, dailyCapUnits, verificationMode, automationKey, autoApprove, bonusWindowStart, bonusWindowEnd, bonusMultiplier } = req.body ?? {};
+  const { name, unitLabel, creditPerUnit, dailyCapUnits, capMode, verificationMode, automationKey, autoApprove, bonusWindowStart, bonusWindowEnd, bonusMultiplier } = req.body ?? {};
   if (!name || !unitLabel || !creditPerUnit || !verificationMode) {
     return res.status(400).json({ error: 'name, unitLabel, creditPerUnit, verificationMode required' });
   }
@@ -910,17 +1328,39 @@ router.post('/api/admin/work-types', wrap(requireAdmin, async (req, res) => {
     multiplier = Math.min(99, Math.max(1, m));
   }
 
+  // Cap mode (spec §7.2): hard_cap/soft_review require a positive threshold;
+  // uncapped stores no threshold. Backward-compatible default: a supplied
+  // number means hard_cap, absent means uncapped.
+  const hasThreshold =
+    dailyCapUnits !== undefined && dailyCapUnits !== null && dailyCapUnits !== '';
+  const nextCapMode =
+    capMode ?? (hasThreshold ? 'hard_cap' : 'uncapped');
+  if (!['hard_cap', 'uncapped', 'soft_review'].includes(nextCapMode)) {
+    return res.status(400).json({ error: 'capMode must be hard_cap, uncapped or soft_review' });
+  }
+  const parsedThreshold = hasThreshold ? Number(dailyCapUnits) : null;
+  if (hasThreshold && (!Number.isFinite(parsedThreshold) || (parsedThreshold as number) <= 0)) {
+    return res.status(400).json({ error: 'dailyCapUnits must be a positive number' });
+  }
+  if (nextCapMode !== 'uncapped' && parsedThreshold === null) {
+    return res.status(400).json({ error: 'dailyCapUnits is required for hard_cap and soft_review' });
+  }
+  const threshold = nextCapMode === 'uncapped' ? null : parsedThreshold;
+
   await query(
-    `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units, verification_mode, automation_key, auto_approve, bonus_window_start, bonus_window_end, bonus_multiplier)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units, cap_mode, verification_mode, automation_key, auto_approve, bonus_window_start, bonus_window_end, bonus_multiplier)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
      ON CONFLICT (name) DO UPDATE SET
+       unit_label = EXCLUDED.unit_label,
        credit_per_unit = EXCLUDED.credit_per_unit,
        daily_cap_units = EXCLUDED.daily_cap_units,
+       cap_mode = EXCLUDED.cap_mode,
+       verification_mode = EXCLUDED.verification_mode,
        auto_approve = EXCLUDED.auto_approve,
        bonus_window_start = EXCLUDED.bonus_window_start,
        bonus_window_end = EXCLUDED.bonus_window_end,
        bonus_multiplier = EXCLUDED.bonus_multiplier`,
-    [name, unitLabel, Number(creditPerUnit), dailyCapUnits ? Number(dailyCapUnits) : null, verificationMode, automationKey ?? null, autoApprove ?? false, start, end, multiplier]
+    [name, unitLabel, Number(creditPerUnit), threshold, nextCapMode, verificationMode, automationKey ?? null, autoApprove ?? false, start, end, multiplier]
   );
   await query(
     `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'WORK_TYPE_UPDATED', $2)`,
