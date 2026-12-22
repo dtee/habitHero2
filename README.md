@@ -33,6 +33,9 @@ psql "$DATABASE_URL" -f server/src/db/migrations/005-account-sync-trigger.sql
 # Existing database: apply the Khan activity + auto-approve migration once
 psql "$DATABASE_URL" -f server/src/db/migrations/006-khan-activity-auto-approve.sql
 
+# Existing database: apply the Lichess minutes + puzzles migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/007-lichess-minutes-puzzles.sql
+
 # Seed initial data (work types, packages, whitelist)
 npx tsx server/src/db/seed.ts
 
@@ -90,7 +93,7 @@ Per-user external accounts are stored in `user_accounts` and editable via `/admi
 
 - **Keybr**: add the profile URL (public page).
 - **Khan Academy**: add a username/profile URL for reference plus that account's session cookies JSON. Cookies are encrypted at rest and never returned by the API; refresh them in `/admin/users` when the check reports an expired session.
-- **Lichess**: add the Lichess username (checked through the public Lichess games API; the existing chess work type becomes `HYBRID`, 1 credit per 5-minute block).
+- **Lichess**: add the Lichess username (checked through the public Lichess games and activity APIs). Chess time pays 1 credit per minute (cap 60 minutes/day, auto-approved); solved puzzles pay 1 credit per puzzle under the `Chess Puzzles (Lichess)` work type (cap 10 puzzles/day, auto-approved). Corresponding `Chess (Lichess / Chess.com)` remains HYBRID because Chess.com is manual only.
 
 ## Architecture
 

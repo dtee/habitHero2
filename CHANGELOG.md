@@ -7,3 +7,4 @@
 - Active linked accounts are synced automatically every 2 hours between 08:00 and 20:00 (household timezone).
 - Keybr and Khan Academy automated work types now auto-approve credits immediately on Sync instead of waiting in the admin approval queue.
 - Khan Academy now also rewards Programming sessions and Videos/Walkthroughs/Articles, and Keybr carries leftover seconds between syncs so short sessions count.
+- Lichess chess now pays 1 credit per minute (cap 60 minutes/day) and is auto-approved; solved Lichess puzzles pay 1 credit each under the new `Chess Puzzles (Lichess)` work type (cap 10/day).

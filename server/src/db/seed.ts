@@ -85,7 +85,8 @@ async function seed() {
     ['Khan Academy — Programming', 'activity', 2, 8, 'AUTO', 'khan_programming', true],
     ['Khan Academy — Videos & Walkthroughs', 'activity', 1, 8, 'AUTO', 'khan_learning', true],
     ['Keybr Typing Practice', 'minute', 1, 30, 'AUTO', 'keybr', true],
-    ['Chess (Lichess / Chess.com)', '5-minute block', 1, 12, 'HYBRID', 'lichess', false],
+    ['Chess Puzzles (Lichess)', 'puzzle', 1, 10, 'AUTO', 'lichess_puzzles', true],
+    ['Chess (Lichess / Chess.com)', 'minute', 1, 60, 'HYBRID', 'lichess', true],
     ['Math Problems', 'problem', 1, 20, 'MANUAL', null, false],
     ['Bonus: Tidy Room / Help Chore', 'task', 10, 2, 'MANUAL', null, false],
   ];

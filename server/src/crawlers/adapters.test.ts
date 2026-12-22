@@ -11,9 +11,13 @@ import {
   type ExerciseSession,
 } from './khan.js';
 import {
-  computeLichessBlocks,
+  computeLichessMinutes,
+  computeLichessPuzzleDelta,
+  countLichessPuzzles,
+  selectCurrentActivityBucket,
   sumLichessSeconds,
   summarizeLichess,
+  type LichessActivityEntry,
   type LichessGame,
 } from './lichess.js';
 import type { WatermarkState } from './types.js';
@@ -177,19 +181,19 @@ describe('Lichess game time and blocks', () => {
     assert.strictEqual(sumLichessSeconds(games, TODAY, TZ).seconds, 1800);
   });
 
-  it('awards whole 5-minute blocks and preserves leftover seconds', () => {
-    const first = computeLichessBlocks(760, null, TODAY, NOW);
-    assert.strictEqual(first.blocks, 2);
-    assert.strictEqual(first.nextWatermark?.lastCounter, 600);
+  it('awards whole minutes and preserves leftover seconds', () => {
+    const first = computeLichessMinutes(760, null, TODAY, NOW);
+    assert.strictEqual(first.minutes, 12);
+    assert.strictEqual(first.nextWatermark?.lastCounter, 720);
 
-    const second = computeLichessBlocks(900, first.nextWatermark, TODAY, NOW);
-    assert.strictEqual(second.blocks, 1);
+    const second = computeLichessMinutes(900, first.nextWatermark, TODAY, NOW);
+    assert.strictEqual(second.minutes, 3);
     assert.strictEqual(second.nextWatermark?.lastCounter, 900);
   });
 
   it('resets baseline on a new day', () => {
-    const result = computeLichessBlocks(600, wm({ lastCounter: 1800, syncedDay: '2026-12-20' }), TODAY, NOW);
-    assert.strictEqual(result.blocks, 2);
+    const result = computeLichessMinutes(600, wm({ lastCounter: 1800, syncedDay: '2026-12-20' }), TODAY, NOW);
+    assert.strictEqual(result.minutes, 10);
   });
 
   it('summarizes account attributes for the day', () => {
@@ -197,5 +201,46 @@ describe('Lichess game time and blocks', () => {
       'games today': 3,
       'minutes today': 15,
     });
+  });
+
+  it('selects the activity bucket containing now and counts solved/failed puzzles', () => {
+    const activity: LichessActivityEntry[] = [
+      {
+        interval: { start: Date.UTC(2026, 11, 22), end: Date.UTC(2026, 11, 23) },
+        puzzles: { score: { win: 3, loss: 1, draw: 0 } },
+      },
+      {
+        interval: { start: Date.UTC(2026, 11, 21), end: Date.UTC(2026, 11, 22) },
+        puzzles: { score: { win: 2, loss: 0, draw: 0 } },
+      },
+    ];
+    const bucket = selectCurrentActivityBucket(activity, new Date('2026-12-22T03:00:00Z'));
+    assert.ok(bucket);
+    assert.strictEqual(bucket.interval?.start, Date.UTC(2026, 11, 22));
+    assert.deepStrictEqual(countLichessPuzzles(bucket), { solved: 3, failed: 1 });
+    assert.strictEqual(selectCurrentActivityBucket(activity, new Date('2026-12-20T12:00:00Z')), null);
+    assert.deepStrictEqual(countLichessPuzzles(null), { solved: 0, failed: 0 });
+  });
+
+  it('awards puzzle deltas and resets the baseline on a new UTC activity day', () => {
+    const first = computeLichessPuzzleDelta(3, null, '2026-12-22', NOW);
+    assert.strictEqual(first.puzzles, 3);
+    assert.deepStrictEqual(first.nextWatermark, {
+      lastSyncedAt: NOW,
+      lastCounter: 3,
+      syncedDay: '2026-12-22',
+    });
+
+    const second = computeLichessPuzzleDelta(4, first.nextWatermark, '2026-12-22', NOW);
+    assert.strictEqual(second.puzzles, 1);
+    assert.strictEqual(second.nextWatermark?.lastCounter, 4);
+
+    const noNew = computeLichessPuzzleDelta(4, second.nextWatermark, '2026-12-22', NOW);
+    assert.strictEqual(noNew.puzzles, 0);
+    assert.strictEqual(noNew.nextWatermark, null);
+
+    const nextDay = computeLichessPuzzleDelta(1, second.nextWatermark, '2026-12-23', NOW);
+    assert.strictEqual(nextDay.puzzles, 1);
+    assert.strictEqual(nextDay.nextWatermark?.lastCounter, 1);
   });
 });

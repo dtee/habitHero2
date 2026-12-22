@@ -14,7 +14,8 @@ Seed targets: `work_types`, `access_packages`, ledger rules. All values are admi
 | Khan Academy — Multiplication & Division | AUTO | 2 credits / completed exercise | 8 exercises | 16 |
 | Khan Academy — Word Problems (mixed) | AUTO | 2 credits / completed exercise | 4 exercises | 8 |
 | Keybr | AUTO | 1 credit / minute practiced | 30 minutes | 30 |
-| Chess (Lichess/Chess.com) | HYBRID (Lichess auto, Chess.com manual) | 1 credit / 5 minutes | 60 minutes | 12 |
+| Chess (Lichess/Chess.com) | HYBRID (Lichess auto, Chess.com manual) | 1 credit / minute | 60 minutes | 60 |
+| Chess Puzzles (Lichess) | AUTO | 1 credit / solved puzzle | 10 puzzles | 10 |
 | Math Problems | MANUAL | 1 credit / correct problem | 20 problems | 20 |
 | Bonus: Tidy Room / Help Chore | MANUAL | 10 credits / task | 2 tasks | 20 |
 
@@ -38,7 +39,7 @@ Seed targets: `work_types`, `access_packages`, ledger rules. All values are admi
 ## 5. Rationale (one line each)
 1. **Credits = minutes:** a kid can price rewards mentally with zero arithmetic, and every cost stays tweakable by editing one integer.
 2. **Khan at 2/exercise, capped:** rewards real completed work (not passive video-watching) while the cap stops grind-farming.
-3. **Chess lowest rate, math per-problem:** chess is fun so it earns less per minute (anti-farming), while math rewards discrete correct answers a parent can spot-check.
+3. **Chess and puzzles per unit, math per-problem:** chess pays 1 credit per minute up to 60 minutes/day; puzzles pay 1 credit per solved puzzle up to 10/day; math rewards discrete correct answers a parent can spot-check.
 4. **Bulk discount on fixed blocks:** scheduled blocks match household routines and make saving up worthwhile, while flexible chunks stay slightly pricier per minute.
 5. **Indefinite rollover:** one of the few "save" mechanics kids actually use; no streaks/taxes needed for fairness.
 6. **No stacking:** one active pass keeps enforcement state simple and prevents double-earning windows.
