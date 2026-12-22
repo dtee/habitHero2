@@ -69,7 +69,7 @@ describe('Scheduled account sync', () => {
     assert.deepStrictEqual(summary, { attempted: 2, ok: 1, failed: 1, skipped: 0 });
   });
 
-  it('uses a cron expression covering 8:00 through 20:00 every 2 hours', () => {
-    assert.strictEqual(ACCOUNT_SYNC_CRON, '0 8-20/2 * * *');
+  it('uses a cron expression covering 7:00 through 23:00 every 2 hours', () => {
+    assert.strictEqual(ACCOUNT_SYNC_CRON, '0 7-23/2 * * *');
   });
 });

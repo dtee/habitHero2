@@ -1,6 +1,6 @@
 /**
- * Scheduled account sync — runs every 2 hours between 08:00 and 20:00 in the
- * household timezone (08, 10, 12, 14, 16, 18, 20). Each active linked account
+ * Scheduled account sync — runs every 2 hours between 07:00 and 23:00 in the
+ * household timezone (07, 09, 11, 13, 15, 17, 19, 21, 23). Each active linked account
  * with a supported provider is synced on its own, so one bad credential never
  * blocks the others. Every run is recorded in automation_runs (ACCOUNT_SYNC).
  */
@@ -10,7 +10,7 @@ import { getSettings } from '../services/settings.js';
 import { providerAdapters } from './registry.js';
 import { runAutoCheck } from './runner.js';
 
-export const ACCOUNT_SYNC_CRON = '0 8-20/2 * * *';
+export const ACCOUNT_SYNC_CRON = '0 7-23/2 * * *';
 export const DEFAULT_ACCOUNT_SYNC_TIMEZONE = 'America/Los_Angeles';
 
 export interface SyncAccountRow {
@@ -143,6 +143,6 @@ export async function startAccountSyncScheduler(): Promise<void> {
   );
 
   console.log(
-    `Account sync scheduler started (cron "${ACCOUNT_SYNC_CRON}", timezone ${timezone}; 08:00–20:00 every 2 hours).`
+    `Account sync scheduler started (cron "${ACCOUNT_SYNC_CRON}", timezone ${timezone}; 07:00–23:00 every 2 hours).`
   );
 }
