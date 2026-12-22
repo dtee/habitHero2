@@ -2,6 +2,8 @@
 
 Companion to `credit-economy.md`. All numbers below reference the seeded defaults there.
 
+> **Canonical work rules:** Work submissions, cap modes, automated-sync deduplication, the unified work line item, and Calendar views are specified in `spec.md` §7–§9. This file summarises the flows only; where a summary here differs, `spec.md` is authoritative. The shared AppShell, breadcrumb, permission, and credit-rate rules are unchanged.
+
 ## 0. Auth & Roles
 - Pocket ID OIDC login (Authorization Code Flow + PKCE S256). No local password form or signup UI: unauthenticated app pages 302 to `/auth/login`, which starts Pocket ID authorization.
 - `/auth/callback` verifies state, nonce, PKCE verifier, ID-token signature/issuer/audience/expiry, and maps groups on login: admin group → `admin`, user group → `user`, neither → 403 error page. Failure pages show a retry button and never auto-redirect.
@@ -16,12 +18,15 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 - **Earn Today strip** (the motivating part): one row per work type showing progress toward its daily cap and credits still earnable, e.g.
   - Keybr: `12 / 30 min used — up to +18 credits today`
   - Khan Fractions: `3 / 8 exercises — up to +10 credits today`
-- Quick actions: **Check My Work (Auto)** · Submit Work · **Redeem Credits**.
+  - `uncapped` work types show `No daily limit`; `soft_review` types show their parent-review threshold instead of a remaining cap (`spec.md` §7.2).
+- **Recent work**: the latest unified manual and automated work line items, newest first (`spec.md` §7.1).
+- Quick actions: **Check My Work (Auto)** · **Log work** · **Redeem Credits**.
 
-### Earn (`/earn`)
-- Catalog cards sorted by credits-per-unit ("Top Earner" badge), each showing today's used/cap and remaining credits.
-- Manual submission form: work type, units/minutes, optional note → creates `PENDING` submission.
-- **Auto-Check button** → runs the checker (see §3) over every active linked account of the signed-in user from `/admin/users` (Keybr profiles, Khan Academy accounts, Lichess usernames), shows a generic checking state, then one result line per account: credits earned, "No new work detected", or that account's friendly error (for example an expired Khan session). If the user has no linked accounts, the UI says to ask a parent to add one.
+### Credits → Earn
+- Catalog cards sorted by credits-per-unit ("Top Earner" badge). Each shows its cap mode: remaining units for a `hard_cap`, `No daily limit` for `uncapped`, or the review threshold for `soft_review`.
+- **Log work** opens the shared mobile-first sheet: work-type picker, quantity stepper/input, optional note, live estimated credits and inline cap errors. It creates a `PENDING` manual item. Pending manual items can be edited or cancelled; auto-pending items cannot (`spec.md` §7.3).
+- **Check my work** runs over every active linked account of the signed-in user. It shows loading, credited/review/zero-credit/no-activity summaries and friendly per-source failures, plus a per-source **Last synced** line. No linked accounts points to Accounts (`spec.md` §7.4). The underlying contract is in §3 below.
+- **Today's work** lists today's manual and automated line items together, newest first, including Pending, Approved, Adjusted, Rejected and Auto-credited items. Rejected and Adjusted items show the parent note; "Submit again" is offered only for Rejected items.
 
 ### Redeem / Unlock (`/store`) — Raiden-initiated unlock flow
 1. Store lists all packages from `access_packages` with exact credit cost, "fits your balance ✓/✗", and exact unlock→relock times.
@@ -30,8 +35,9 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 4. If a pass is already SCHEDULED/ACTIVE: store cards are disabled with "Internet unlock in progress — X min left". No stacking (per economy rules).
 5. Redemption never extends past `window_end` for fixed blocks; unused minutes are not refunded.
 
-### History (`/history`)
-- Timeline: earned credits (Pending/Approved/Rejected badges), auto-check proofs, past redemptions.
+### Calendar and activity (`/calendar`)
+- One shared Calendar route with **Day**, **3–4 Days**, **Week** and **Month** views. Day shows the breakdown plus unified manual and automated line items; wider views use compact summaries and markers with tap-to-inspect day detail. The view defaults to Day on a first mobile visit and is persisted per viewer (`spec.md` §8).
+- Rejected and Adjusted work remains visible with its parent note. Parents use the `Viewing` control for All users or one user; users see only their own data.
 
 ## 2. Admin Flow (Parent Console)
 
@@ -42,7 +48,7 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 - Navigation is one click from any page — no browser back button needed to move between pages.
 
 ### Overview (`/admin`)
-- **Approval Queue**: pending submissions (manual + flagged auto) with one-click **Approve / Edit Credit & Approve / Reject (reason)**. Auto-approved work types skip this queue.
+- **Approval Queue**: pending manual and review-first/flagged automated items as unified work line-item cards. Actions are **Approve**, **Adjust credits & approve** (awarded amount + required parent note) and **Reject** (required parent note), using the responsive sheets on phones (`spec.md` §7.5). Auto-approved work types skip this queue unless a `soft_review` threshold flags the item for review.
 - **Enforcement Status card** (top of page): a single glance answers "are we in blackout mode right now?"
   - Headline line, green when unlocked and red when blocked, reflects the **live AdGuard rule state** when AdGuard is reachable (falling back to this server's DB desired state only when it is not):
     - `BLOCKED MODE — all N devices blocked` when every managed device is blocked.
@@ -57,13 +63,8 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 - **Network Status card**: AdGuard connectivity (`Connected`/`Unreachable`), OPNsense connectivity, active passes and emergency bypasses with their end times, last sync timestamp.
 - **Quick Override**: Grant 15m Bonus · Force Blackout Now · Emergency Unblock (see below).
 
-### Day-Over-Day Calendar (`/admin/calendar`)
-- Date strip (last 14 days + today); click a day → detail panel:
-  - Credits earned, broken down by work type (incl. per-Khan-course rows).
-  - Submissions that day: approved / rejected / still pending.
-  - Redemptions used (package, time window, credits spent).
-  - Emergency unblocks and admin overrides applied.
-- This is the "how has he been doing" view — no charts needed for MVP, just the day cards.
+### Calendar (`/calendar`)
+- Replaced by the shared multi-range Calendar in `spec.md` §8: Day, 3–4 Days, Week and Month, with the parent `Viewing` control and user-only self scoping. Day contains the detailed breakdown and unified work line items; Week adds Earn/Burn/Streak summaries; Month carries only compact earned/unlocked/parent-blocked markers.
 
 ### Users & Linked Accounts (`/admin/users`)
 - Lists every user (admin + user) with username/email, display name, role, and last login.
@@ -96,6 +97,8 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 
 **Core rule: award the delta since last sync, never the total.** Each provider stores a watermark (`last_synced_at` + counter) per work type; every run computes `current − watermark`, awards that, then advances the watermark. Re-clicking Check My Work always awards 0 for already-counted work — this solves "hard to bucket by minute / update last credit each time."
 
+The full server-side idempotency contract is in `spec.md` §7.4: durable provider-item identities or watermark deltas are committed with the item and ledger, repeated or concurrent runs are no-ops, and a Rejected or cancelled item is never recreated. "Today", caps, review thresholds and Calendar ranges use the household timezone, with optional backdated manual work dates (`spec.md` §7.2).
+
 | Provider | What the checker reads | Credit math | Idempotency |
 |---|---|---|---|
 | **Khan Academy** | Completed exercises **per course** for each linked Khan account (course = `work_types` row, `automation_key = khan_<course>`); each account uses its own encrypted session cookies | 2 credits/exercise × new completions since that account's watermark; user daily cap shared | Per-account, per-course watermark; course A re-check never touches course B |
@@ -103,7 +106,7 @@ Companion to `credit-economy.md`. All numbers below reference the seeded default
 | **Lichess** | Finished non-correspondence games today for each linked **Lichess username** via the public games API | 5-minute blocks from game time; user daily cap shared with manual chess entries | Per-account watermark; leftover seconds kept for next check |
 
 - Run record (`automation_runs`): trigger (kid button / schedule), provider, stdout/summary JSON, credits calculated, errors.
-- Per `work_types.auto_approve`: true → auto-approve + ledger write; false → `PENDING` in admin queue.
+- Per `work_types.auto_approve`: true → auto-approve + ledger write; false → `PENDING` in admin queue. A `soft_review` item above its threshold is routed to `PENDING` review even when `auto_approve` is true (`spec.md` §7.2). Hard-cap limits are rejected for manual requests rather than silently clamped; automated activity above the remaining cap is recorded with 0 awarded credits.
 - Failure path: session/token expired → friendly kid message + admin alert on `/admin/automation`.
 
 ## 4. Khan Academy course breakdown (seeded rows)
@@ -127,3 +130,5 @@ Admin can add more course rows later via `/admin/rules`; the checker discovers c
 - `credit_ledger.redemption_id` → real FK to `access_redemptions(id)`
 - `user_accounts (id, user_id, provider, label, identifier, secret_encrypted, is_active, created_at, updated_at)` with `UNIQUE (user_id, provider, lower(identifier))` — multiple per-user external accounts per provider; replaces `user_links` and the old household-wide `keybr.profile_url` setting
 - `provider_watermarks` primary key `(work_type_id, user_account_id)` — per-account dedupe; `work_submissions.user_account_id` records which account earned credits; `automation_runs.user_id` records which user ran the check
+
+Schema additions implied by the work-submission and Calendar rules (`cap_mode`, separate calculated/awarded credits, durable provider-item identities, force-block history and others) are implementation follow-ups, listed with the assumptions they depend on in `spec.md` §9. They are not claimed as existing schema here.

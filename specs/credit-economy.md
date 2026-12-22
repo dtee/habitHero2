@@ -2,6 +2,8 @@
 
 Seed targets: `work_types`, `access_packages`, ledger rules. All values are admin-tweakable defaults. Household timezone is configurable; fixed blocks are DST-safe.
 
+> Credit rates and redemption prices below are unchanged. Whether a work type enforces its daily number as a hard limit, no limit, or a parent-review threshold is governed by the `cap_mode` rules in `spec.md` §7.2.
+
 ## 1. Base Unit & Exchange Rate
 - **1 credit = 1 minute of internet access.** No conversion math for a 10-year-old: "credits are minutes."
 - Fixed scheduled blocks sell at a small bulk discount vs. flexible chunks (see §3).
