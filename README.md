@@ -123,11 +123,12 @@ See `specs/credit-economy.md` for the full table. Summary:
 ## Enforcement Flow
 
 1. Kid redeems credits → ledger debit + redemption row
-2. Scheduler (30s) activates/expires redemptions and manual bypasses
+2. Scheduler (configurable cadence, default 5 min) activates/expires redemptions and manual bypasses
 3. RuleBuilder computes per-device desired AdGuard rules from DB state
 4. DeviceSync keeps managed `hh-<device-name>` AdGuard clients in sync
 5. SyncService pushes `$client=<name>` rules to AdGuard Home and verifies the read-back
 6. Manual bypass (emergency unblock) is a separate state machine — never touches credits
+7. "Unblock Forever" writes a marker into AdGuard's user rules (`! hh:forever-unblock <client> <timestamp>`) so every instance sharing this AdGuard knows the device is intentionally unblocked and will not auto-reblock it. A UI Block (force-blackout) still wins and removes the marker. The enforcement cadence is configurable in Admin → Settings.
 
 ## Devices & AdGuard Clients
 
@@ -155,6 +156,9 @@ See `specs/device-management.md` for the full contract. Summary:
   devices of a user, or unblock all devices of a user. Force-block at device,
   user, or group level wins over passes and bypasses; an active redemption
   unlocks all of the redeeming user's active devices that are not force-blocked.
+  A "forever" unblock writes a cross-instance marker into AdGuard's user rules
+  (`! hh:forever-unblock <client> <timestamp>`) so the device is not auto-reblocked
+  by another instance; a UI Block (force-blackout) still wins and removes it.
 - `/admin/devices` has **Check devices** (read-only comparison against AdGuard
   clients, live rules, and OPNsense ARP) and **Sync devices to AdGuard**
   (reconciles managed clients, pushes/verifies rules, removes stale `hh-`
@@ -166,3 +170,7 @@ See `specs/device-management.md` for the full contract. Summary:
 - **Sync State from AdGuard** reads AdGuard's live user rules and updates each
   device's stored `adguard_state` (Blocked when its `||*$client=<client-name>`
   catch-all rule is present, otherwise Unlocked) plus its sync timestamp.
+- The enforcement sync cadence is configurable in **Admin → Settings**
+  (`Enforcement Sync Cadence (minutes)`, default 5). Redemption and bypass
+  creation push immediately, so the cadence only affects expiry and the periodic
+  re-check / retry.

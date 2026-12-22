@@ -22,6 +22,7 @@ import { providerAdapters } from '../crawlers/registry.js';
 import { syncEnforcement, getSyncStatus } from '../enforcement/sync.js';
 import { syncDevicesToAdGuard, getDeviceSyncStatus } from '../enforcement/deviceSync.js';
 import { buildDesiredRules, rulesBlockClient } from '../enforcement/ruleBuilder.js';
+import { formatForeverMarker, parseForeverMarkers } from '../enforcement/foreverMarkers.js';
 import {
   DeviceServiceError,
   type DeviceInput,
@@ -717,6 +718,24 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
       [targetId, admin.id, reasonText, endsAt]
     );
   }
+
+  // Forever unblock: write a marker into AdGuard's user rules so every Habit
+  // Hero instance sharing this AdGuard knows the device is intentionally
+  // unblocked and must not auto-reblock it. The marker is a `!` comment line;
+  // force-blackout (a UI Block) still wins and removes it on the next sync.
+  let markerClientNames: string[] = [];
+  if (forever) {
+    const clients = await many<{ adguard_client_name: string }>(
+      targetType === 'device'
+        ? `SELECT adguard_client_name FROM devices WHERE id = $1`
+        : targetType === 'user'
+          ? `SELECT adguard_client_name FROM devices WHERE user_id = $1`
+          : `SELECT adguard_client_name FROM devices WHERE group_id = $1`,
+      [targetId]
+    );
+    markerClientNames = clients.map((c) => c.adguard_client_name);
+  }
+
   await query(
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'BYPASS_CREATED', $2, $3)`,
     [
@@ -725,7 +744,7 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
       JSON.stringify({ minutes, forever, reason: reasonText, targetType, targetId, groupName, userName, deviceName }),
     ]
   );
-  await syncEnforcement();
+  await syncEnforcement({ markerClientNames });
   res.json({
     ok: true,
     bypassId: bypass.rows[0].id,
@@ -743,7 +762,9 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
 // ---------- Admin: force blackout (kill-switch, spec.md §3.B.1) ----------
 // Overrides passes AND bypasses: pushes the catch-all block rule(s) regardless
 // of active redemptions. Targets all groups (legacy), one group, one user
-// (all their devices), or one device.
+// (all their devices), or one device. Turning blackout ON also removes any
+// forever-unblock marker for the targeted clients, so the UI-driven block wins
+// over the marker (see enforcement/foreverMarkers.ts).
 router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { groupId, userId, deviceId, enabled } = req.body ?? {};
@@ -751,6 +772,23 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
   const targets = [groupId, userId, deviceId].filter((v) => typeof v === 'string' && v.length > 0);
   if (targets.length > 1) {
     return res.status(400).json({ error: 'only one of groupId, userId, or deviceId may be given' });
+  }
+
+  // Managed client names to clear forever-unblock markers for (only when
+  // turning blackout ON). Empty when blackout is being turned OFF.
+  const dropMarkerClientNames: string[] = [];
+  if (on) {
+    const clientRows = await many<{ adguard_client_name: string }>(
+      !groupId && !userId && !deviceId
+        ? `SELECT adguard_client_name FROM devices WHERE is_active = true`
+        : groupId
+          ? `SELECT adguard_client_name FROM devices WHERE group_id = $1 AND is_active = true`
+          : userId
+            ? `SELECT adguard_client_name FROM devices WHERE user_id = $1 AND is_active = true`
+            : `SELECT adguard_client_name FROM devices WHERE id = $1 AND is_active = true`,
+      !groupId && !userId && !deviceId ? [] : [groupId ?? userId ?? deviceId]
+    );
+    dropMarkerClientNames.push(...clientRows.map((c) => c.adguard_client_name));
   }
 
   if (!groupId && !userId && !deviceId) {
@@ -762,7 +800,7 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
       `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', 'all', $2)`,
       [admin.id, JSON.stringify({ enabled: on })]
     );
-    await syncEnforcement();
+    await syncEnforcement({ dropMarkerClientNames });
     return res.json({ ok: true, scope: 'all', enabled: on, groups: groups.map((g) => g.name) });
   }
 
@@ -774,7 +812,7 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
       `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
       [admin.id, g.id, JSON.stringify({ enabled: on, targetType: 'group', groupName: g.name })]
     );
-    await syncEnforcement();
+    await syncEnforcement({ dropMarkerClientNames });
     return res.json({ ok: true, groupId: g.id, groupName: g.name, enabled: on, targetType: 'group' });
   }
 
@@ -789,7 +827,7 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
       `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
       [admin.id, u.id, JSON.stringify({ enabled: on, targetType: 'user', userName: u.display_name })]
     );
-    await syncEnforcement();
+    await syncEnforcement({ dropMarkerClientNames });
     return res.json({ ok: true, userId: u.id, userName: u.display_name, enabled: on, targetType: 'user' });
   }
 
@@ -800,7 +838,7 @@ router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => 
     `INSERT INTO audit_logs (actor_id, action, target, detail_json) VALUES ($1, 'FORCE_BLACKOUT', $2, $3)`,
     [admin.id, d.id, JSON.stringify({ enabled: on, targetType: 'device', deviceName: d.name })]
   );
-  await syncEnforcement();
+  await syncEnforcement({ dropMarkerClientNames });
   res.json({ ok: true, deviceId: d.id, deviceName: d.name, enabled: on, targetType: 'device' });
 }));
 
@@ -1085,6 +1123,7 @@ router.get('/api/admin/settings', wrap(requireAdmin, async (_req, res) => {
     opnsensePasswordSet: !!s.opnsensePassword,
     timezone: s.timezone,
     browserlessUrl: s.browserlessUrl,
+    enforcementCadenceMinutes: s.enforcementCadenceMinutes,
   });
 }));
 
@@ -1159,10 +1198,13 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
   if (desired !== null && adguardOk) {
     try {
       liveRules = await adguard.getUserRules();
+      // Compare against the rule set the sync would actually push, honoring
+      // forever-unblock markers, so a marker-held client is not falsely
+      // reported as "out of sync".
       const wanted = new Set(desired.rules);
       const live = new Set(liveRules);
       const missing = desired.rules.filter(r => !live.has(r));
-      const extra = liveRules.filter(r => !wanted.has(r));
+      const extra = liveRules.filter(r => !wanted.has(r) && !parseForeverMarkers([r]).size);
       inSync = missing.length === 0 && extra.length === 0;
     } catch {
       liveRules = null;
@@ -1241,7 +1283,13 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
     } else if (d.kind === 'unconfigured') {
       detail = 'No internal IP or MAC — no AdGuard client';
     }
-    if (actualBlocked !== null && actualBlocked !== desiredBlocked) {
+    // A forever-unblock marker intentionally suppresses the block rule in
+    // AdGuard. That is not drift, so do not flag it as out of sync.
+    const markerHeld =
+      liveRules !== null && parseForeverMarkers(liveRules).has(d.clientName);
+    const drift =
+      actualBlocked !== null && actualBlocked !== desiredBlocked && !markerHeld;
+    if (drift) {
       detail = `${detail} — AdGuard is currently ${
         actualBlocked ? 'blocking' : 'unlocked'
       } (out of sync; press Sync to AdGuard Now)`;

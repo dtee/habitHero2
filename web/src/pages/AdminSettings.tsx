@@ -58,6 +58,7 @@ export default function AdminSettings() {
     { key: 'opnsense.password', label: 'OPNsense API Secret', secret: true, set: settings.opnsensePasswordSet },
     { key: 'timezone', label: 'Household Timezone', secret: false, value: settings.timezone },
     { key: 'browserless.url', label: 'Browserless WSS URL', secret: false, value: settings.browserlessUrl },
+    { key: 'enforcement.cadence_minutes', label: 'Enforcement Sync Cadence (minutes)', secret: false, value: settings.enforcementCadenceMinutes ?? 5 },
   ];
 
   return (

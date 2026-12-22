@@ -271,6 +271,39 @@ Actions:
 - Existing group-level force blackout/bypass remains supported.
 - All admin actions write `audit_logs`.
 
+### 6.1 Forever-unblock markers (cross-instance)
+
+Dev and prod Habit Hero instances can share one AdGuard Home. When prod creates a
+forever bypass (`manual_bypass.ends_at IS NULL`) it unblocks the device, but the
+other instance's scheduler would otherwise recompute its own (still "blocked")
+state and re-push the catch-all block rule, re-blocking the device. To stop that,
+a **forever-unblock marker** is written into AdGuard's user rules as a comment
+line:
+
+```
+! hh:forever-unblock <client-name> <ISO-8601 timestamp>
+```
+
+- **Written** when a forever bypass is created (device, user, or group scope),
+  for every managed client the bypass covers. The timestamp answers "when was
+  this unblocked forever" and is written once (the first assert wins), so the
+  marker stays stable across syncs.
+- **Honored on every rule push**: a marked client that is NOT force-blocked is
+  pushed WITHOUT its catch-all block rule, so automated syncs leave it
+  unblocked. Markers are de-duplicated per client.
+- **Removed when force-blackout is applied**: force-blackout (a UI Block) wins
+  over the marker. Turning blackout ON removes the marker for the targeted
+  clients and pushes the block rule, so the device re-blocks.
+- **Stale markers are dropped**: a marker for a client this instance does not
+  know is removed on the next sync.
+- Markers live only in AdGuard rules — there is no database column or migration.
+  A client whose marker is lost from AdGuard is re-marked the next time its
+  instance syncs a forever bypass.
+
+The enforcement scheduler tick is **configurable** (settings key
+`enforcement.cadence_minutes`, default 5). Redemption and bypass creation push
+immediately, so this tick is only for expiry and the periodic re-check / retry.
+
 ## 7. API
 
 All routes remain admin-only except `/api/me`.
@@ -303,11 +336,14 @@ All routes remain admin-only except `/api/me`.
   each device's stored `adguard_state` (`blocked`/`unlocked`) and sync timestamp.
   Returns `502` if AdGuard rules cannot be read.
 - `POST /api/admin/force-blackout` — accepts `groupId`, `userId`, or `deviceId`,
-  or no target for the existing all-groups behavior; body `{ enabled }`.
+  or no target for the existing all-groups behavior; body `{ enabled }`. Turning
+  blackout ON also removes any forever-unblock marker for the targeted clients
+  (see §6.1), so a UI Block wins over the marker.
 - `POST /api/admin/bypass` — accepts exactly one of `groupId`, `userId`, or
   `deviceId`, plus `minutes`/`forever` and an optional `reason` (blank defaults to
   `Manual unblock`). Clears the matching
-  force-block and creates the bypass.
+  force-block and creates the bypass. When `forever` is set, a forever-unblock
+  marker is asserted for every managed client the bypass covers (§6.1).
 - `POST /api/admin/sync` — existing "Sync to AdGuard Now" now forces device client
   sync and rules sync; keeps existing response fields and adds device sync info.
 - `GET /api/admin/network-status` — returns per-user and per-device enforcement
@@ -327,11 +363,15 @@ All routes remain admin-only except `/api/me`.
   the last successful push in this process (existing rule-sync pattern) so two
   Habit Hero instances sharing one AdGuard do not overwrite each other every tick.
   Manual syncs force reconciliation.
-- Device sync is not run by the 30-second scheduler. Triggers: login discovery
-  change, admin device mutation, `POST /api/admin/devices/sync`, and
-  `POST /api/admin/sync`.
+- Device sync is not run by the enforcement scheduler (configurable cadence,
+  default 5 minutes — see §6.1). Triggers: login discovery change, admin device
+  mutation, `POST /api/admin/devices/sync`, and `POST /api/admin/sync`.
 - Rules sync verifies readback: after `set_rules`, `getUserRules()` must equal the
   desired set; otherwise the sync fails.
+- Rules sync honors forever-unblock markers (§6.1): before pushing, it reads live
+  AdGuard rules, and a marked client that is not force-blocked is pushed WITHOUT
+  its catch-all block rule. Markers are carried across pushes and dropped when
+  force-blackout is applied.
 - Check never writes DB or AdGuard.
 
 ## 9. Admin UI

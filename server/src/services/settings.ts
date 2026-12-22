@@ -40,6 +40,21 @@ export interface AppSettings {
   opnsensePassword: string;
   timezone: string;
   browserlessUrl: string;
+  /** Enforcement sync cadence in minutes (default 5). */
+  enforcementCadenceMinutes: number;
+}
+
+const DEFAULT_ENFORCEMENT_CADENCE_MINUTES = 5;
+
+/**
+ * Parse the enforcement sync cadence (minutes). Falls back to the default
+ * (5) for missing, non-numeric, or out-of-range values. Clamped to [1, 1440].
+ */
+export function parseEnforcementCadence(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_ENFORCEMENT_CADENCE_MINUTES;
+  const value = Number(raw.trim());
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_ENFORCEMENT_CADENCE_MINUTES;
+  return Math.min(1440, Math.max(1, Math.round(value)));
 }
 
 export async function getSettings(): Promise<AppSettings> {
@@ -59,6 +74,7 @@ export async function getSettings(): Promise<AppSettings> {
     opnsensePassword: map['opnsense.password'] ?? '',
     timezone: map['timezone'] ?? 'America/Los_Angeles',
     browserlessUrl: map['browserless.url'] ?? '',
+    enforcementCadenceMinutes: parseEnforcementCadence(map['enforcement.cadence_minutes']),
   };
 }
 

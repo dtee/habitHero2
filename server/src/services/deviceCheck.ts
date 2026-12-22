@@ -14,6 +14,7 @@ import {
   type DesiredClient,
 } from '../enforcement/deviceSync.js';
 import { buildDesiredRules, rulesBlockClient, type DeviceRuleState } from '../enforcement/ruleBuilder.js';
+import { parseForeverMarkers } from '../enforcement/foreverMarkers.js';
 
 export interface CheckDeviceRow extends DeviceClientRow {
   group_id: string;
@@ -145,6 +146,12 @@ export async function checkDevices(): Promise<DeviceCheckReport> {
 
   const desiredRuleSet = new Set(desiredRules.rules);
   const liveRuleSet = liveRules ? new Set(liveRules) : null;
+  // Forever-unblock markers are comment lines the sync intentionally carries;
+  // they are not rule drift. A marker-held client is unblocked on purpose, so
+  // the rules-in-sync comparison and per-device rule status must not count the
+  // suppressed block rule (or the marker line) as drift.
+  const markers = parseForeverMarkers(liveRules ?? []);
+  const markerHeldClients = new Set(markers.keys());
   const rulesInSync =
     liveRules && liveRuleSet
       ? desiredRuleSet.size === liveRuleSet.size &&
@@ -215,7 +222,11 @@ export async function checkDevices(): Promise<DeviceCheckReport> {
       ruleStatus = 'unknown';
     } else {
       actualBlocked = rulesBlockClient(liveRules, d.adguard_client_name);
-      ruleStatus = state && actualBlocked === state.blocked ? 'synced' : 'drift';
+      // A forever-unblock marker intentionally suppresses the block rule, so a
+      // marked client reads as unlocked even when this instance's DB wants it
+      // blocked. That is not drift.
+      const markerHeld = markerHeldClients.has(d.adguard_client_name);
+      ruleStatus = markerHeld || (state && actualBlocked === state.blocked) ? 'synced' : 'drift';
     }
 
     let opnsenseStatus: OpnsenseCheckStatus;
