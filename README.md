@@ -45,6 +45,9 @@ psql "$DATABASE_URL" -f server/src/db/migrations/009-work-submission-spec.sql
 # Existing database: apply the manual idempotency + force-block history migration once
 psql "$DATABASE_URL" -f server/src/db/migrations/010-idempotency-force-history.sql
 
+# Existing database: apply the work-categories migration once
+psql "$DATABASE_URL" -f server/src/db/migrations/011-work-categories.sql
+
 # Seed initial data (work types, packages, whitelist)
 npx tsx server/src/db/seed.ts
 
@@ -138,6 +141,8 @@ See `specs/credit-economy.md` for the full table. Summary:
 ## Work Submissions & Calendar
 
 Manual work ("Log work") and automated sources share one unified work line item on Home, Credits → Earn, the parent approval queue and the shared **`/calendar`** route. Manual logging is idempotent per form opening, supports whole-number quantities, and can optionally be backdated when `backdating.enabled_days` is set above 0 (off by default). Parents approve at the calculated amount, or adjust/reject with a required note; users can edit or cancel their own Pending manual items and resubmit Rejected ones.
+
+Work types are grouped into **admin-managed categories** (Admin → Work & Credit Rules → Categories): add, rename or delete categories, and assign each work type to one. The Log work sheet groups manual work types by category (uncategorized types fall under "Other"), so kids can find their work fast. Deleting a category never deletes work types — they simply become uncategorized.
 
 `/calendar` works for both roles with **Day**, **3–4 Days**, **Week** (Monday–Sunday) and **Month** views; the chosen view is remembered per viewer in the browser. Users see only their own data; parents can view All users or one selected user. Week shows Earn, Burn and per-user Streak; Month shows earned-credit density, unlocked and parent-blocked markers with a legend and accessible labels. The selected-day detail lists the unified line items, credits by work type, redemptions, emergency unblocks and parent adjustments. See `specs/spec.md` §7–§8 for the full contract.
 

@@ -77,28 +77,44 @@ async function seed() {
   }
 
   // --- Work types (credit-economy.md §2) -----------------------------------
-  const workTypes = [
-    // name, unit, credit/unit, daily cap, mode, automation_key, auto_approve
-    ['Khan Academy — Fractions & Decimals', 'exercise', 2, 8, 'AUTO', 'khan_fractions', true],
-    ['Khan Academy — Multiplication & Division', 'exercise', 2, 8, 'AUTO', 'khan_mult_div', true],
-    ['Khan Academy — Word Problems (mixed)', 'exercise', 2, 4, 'AUTO', 'khan_word_problems', true],
-    ['Khan Academy — Programming', 'activity', 2, 8, 'AUTO', 'khan_programming', true],
-    ['Khan Academy — Videos & Walkthroughs', 'activity', 1, 8, 'AUTO', 'khan_learning', true],
-    ['Keybr Typing Practice', 'minute', 1, 30, 'AUTO', 'keybr', true],
-    ['Chess Puzzles (Lichess)', 'puzzle', 1, 10, 'AUTO', 'lichess_puzzles', true],
-    ['Chess (Lichess / Chess.com)', 'minute', 1, 60, 'HYBRID', 'lichess', true],
-    ['Math Problems', 'problem', 1, 20, 'MANUAL', null, false],
-    ['Bonus: Tidy Room / Help Chore', 'task', 10, 2, 'MANUAL', null, false],
+  // --- Work categories (admin-managed groups) -------------------------------
+  const categories = ['Education', 'Chess', 'Chores', 'Utility'];
+  const categoryIds: Record<string, string> = {};
+  for (const [i, name] of categories.entries()) {
+    const row = await query<{ id: string }>(
+      `INSERT INTO work_categories (name, sort_order)
+       VALUES ($1, $2)
+       ON CONFLICT (name) DO UPDATE SET sort_order = EXCLUDED.sort_order
+       RETURNING id`,
+      [name, i + 1]
+    );
+    categoryIds[name] = row.rows[0].id;
+  }
+
+  // --- Work types (credit-economy.md §2) -----------------------------------
+  const workTypes: Array<[string, string, number, number, string, string | null, boolean, string]> = [
+    // name, unit, credit/unit, daily cap, mode, automation_key, auto_approve, category
+    ['Khan Academy — Fractions & Decimals', 'exercise', 2, 8, 'AUTO', 'khan_fractions', true, 'Education'],
+    ['Khan Academy — Multiplication & Division', 'exercise', 2, 8, 'AUTO', 'khan_mult_div', true, 'Education'],
+    ['Khan Academy — Word Problems (mixed)', 'exercise', 2, 4, 'AUTO', 'khan_word_problems', true, 'Education'],
+    ['Khan Academy — Programming', 'activity', 2, 8, 'AUTO', 'khan_programming', true, 'Education'],
+    ['Khan Academy — Videos & Walkthroughs', 'activity', 1, 8, 'AUTO', 'khan_learning', true, 'Education'],
+    ['Keybr Typing Practice', 'minute', 1, 30, 'AUTO', 'keybr', true, 'Education'],
+    ['Chess Puzzles (Lichess)', 'puzzle', 1, 10, 'AUTO', 'lichess_puzzles', true, 'Chess'],
+    ['Chess (Lichess / Chess.com)', 'minute', 1, 60, 'HYBRID', 'lichess', true, 'Chess'],
+    ['Math Problems', 'problem', 1, 20, 'MANUAL', null, false, 'Education'],
+    ['Bonus: Tidy Room / Help Chore', 'task', 10, 2, 'MANUAL', null, false, 'Chores'],
   ];
-  for (const [name, unit, rate, cap, mode, key, auto] of workTypes) {
+  for (const [name, unit, rate, cap, mode, key, auto, category] of workTypes) {
     await query(
       `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units,
-                               verification_mode, automation_key, auto_approve)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+                               verification_mode, automation_key, auto_approve, category_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (name) DO UPDATE SET
          credit_per_unit = EXCLUDED.credit_per_unit,
-         daily_cap_units = EXCLUDED.daily_cap_units`,
-      [name, unit, rate, cap, mode, key, auto]
+         daily_cap_units = EXCLUDED.daily_cap_units,
+         category_id = COALESCE(EXCLUDED.category_id, work_types.category_id)`,
+      [name, unit, rate, cap, mode, key, auto, categoryIds[category] ?? null]
     );
   }
 

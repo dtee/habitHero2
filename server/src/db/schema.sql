@@ -100,6 +100,14 @@ CREATE TABLE whitelist_domains (
     UNIQUE (group_id, domain)
 );
 
+-- 3b. Work Categories (admin-managed groups for work types) ---------------
+CREATE TABLE work_categories (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name        TEXT NOT NULL UNIQUE CHECK (char_length(name) BETWEEN 1 AND 40),
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- 4. Work Types (credit mapping) ----------------------------------
 -- Deviations from spec.md §2 (see plan):
 --   * course_key folded into automation_key (unique; identifies provider/course)
@@ -121,6 +129,7 @@ CREATE TABLE work_types (
     cap_mode           TEXT NOT NULL DEFAULT 'hard_cap'
                        CHECK (cap_mode IN ('hard_cap','uncapped','soft_review')),
     CHECK (cap_mode = 'uncapped' OR daily_cap_units IS NOT NULL),
+    category_id        UUID REFERENCES work_categories(id) ON DELETE SET NULL,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

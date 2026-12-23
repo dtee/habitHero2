@@ -21,6 +21,8 @@ interface WorkTypeOption {
   usedToday: number;
   remainingUnits: number | null;
   remainingCredits: number | null;
+  categoryId?: string | null;
+  categoryName?: string | null;
 }
 
 interface Props {
@@ -108,12 +110,18 @@ export default function LogWorkSheet({
   const selected = workTypes.find((w) => w.id === workTypeId) ?? null;
   const quantityNum = Number(units);
 
-  // Group by unit label (spec §7.3).
-  const groups = new Map<string, WorkTypeOption[]>();
+  // Group by category (admin-managed); uncategorized types fall under "Other".
+  const categories = new Map<string, WorkTypeOption[]>();
   for (const w of workTypes) {
-    if (!groups.has(w.unitLabel)) groups.set(w.unitLabel, []);
-    groups.get(w.unitLabel)!.push(w);
+    const key = w.categoryName ?? 'Other';
+    if (!categories.has(key)) categories.set(key, []);
+    categories.get(key)!.push(w);
   }
+  const categoryOrder = [...categories.keys()].sort((a, b) => {
+    if (a === 'Other') return 1;
+    if (b === 'Other') return -1;
+    return a.localeCompare(b);
+  });
 
   const backdateDays = Number(me?.backdating?.enabledDays ?? 0);
   const today = String(me?.today ?? '');
@@ -254,18 +262,22 @@ export default function LogWorkSheet({
               required
             >
               <option value="">Select work type…</option>
-              {[...groups.entries()].map(([unit, items]) => (
-                <optgroup key={unit} label={`Measured in ${plural(unit, 2)}`}>
-                  {items.map((w) => {
-                    const full = mode === 'create' && w.capMode === 'hard_cap' && (w.remainingUnits ?? 0) <= 0;
-                    return (
-                      <option key={w.id} value={w.id} disabled={full}>
-                        {w.name} ({w.creditPerUnit} cr/{w.unitLabel}) — {describeCap(w)}
-                      </option>
-                    );
-                  })}
-                </optgroup>
-              ))}
+              {categoryOrder.map((cat) => {
+                const items = categories.get(cat) ?? [];
+                const sorted = [...items].sort((a, b) => a.unitLabel.localeCompare(b.unitLabel) || a.name.localeCompare(b.name));
+                return (
+                  <optgroup key={cat} label={cat === 'Other' ? 'Other' : cat}>
+                    {sorted.map((w) => {
+                      const full = mode === 'create' && w.capMode === 'hard_cap' && (w.remainingUnits ?? 0) <= 0;
+                      return (
+                        <option key={w.id} value={w.id} disabled={full}>
+                          {w.name} ({w.creditPerUnit} cr/{w.unitLabel}) — {describeCap(w)}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                );
+              })}
             </select>
             {selected && (
               <p

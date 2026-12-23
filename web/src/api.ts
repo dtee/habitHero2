@@ -190,6 +190,28 @@ export async function saveWorkType(data: Record<string, unknown>) {
   });
 }
 
+export async function getWorkCategories() {
+  return api('/api/admin/work-categories');
+}
+
+export async function addWorkCategory(name: string) {
+  return api('/api/admin/work-categories', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function updateWorkCategory(id: string, patch: { name?: string; sortOrder?: number }) {
+  return api(`/api/admin/work-categories/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteWorkCategory(id: string) {
+  return api(`/api/admin/work-categories/${id}`, { method: 'DELETE' });
+}
+
 export async function getPackagesAdmin() {
   return api('/api/admin/packages');
 }

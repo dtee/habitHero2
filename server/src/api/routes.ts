@@ -311,21 +311,26 @@ router.get('/api/me', wrap(requireAuth, async (req, res) => {
     verification_mode: string;
     auto_approve: boolean;
     used_today: string;
+    category_id: string | null;
+    category_name: string | null;
   }>(
     `SELECT wt.id, wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units,
             wt.cap_mode, wt.verification_mode, wt.auto_approve,
+            wt.category_id, wc.name AS category_name,
             COALESCE(SUM(ws.units_claimed) FILTER (
               WHERE ws.status IN ('PENDING','APPROVED')
                 AND NOT (ws.source = 'AUTO_SCRIPT' AND ws.credits_awarded = 0)
             ), 0) AS used_today
      FROM work_types wt
+     LEFT JOIN work_categories wc ON wc.id = wt.category_id
      LEFT JOIN work_submissions ws
        ON ws.work_type_id = wt.id
       AND ws.user_id = $1
       AND COALESCE(ws.work_date, (ws.submitted_at AT TIME ZONE $2)::date) = $3::date
      WHERE wt.is_active = true
      GROUP BY wt.id, wt.name, wt.unit_label, wt.credit_per_unit, wt.daily_cap_units,
-              wt.cap_mode, wt.verification_mode, wt.auto_approve
+              wt.cap_mode, wt.verification_mode, wt.auto_approve,
+              wt.category_id, wc.name
      ORDER BY wt.credit_per_unit DESC, wt.name`,
     [user.id, timezone, today]
   );
@@ -400,6 +405,8 @@ router.get('/api/me', wrap(requireAuth, async (req, res) => {
         capMode: mode,
         verificationMode: s.verification_mode,
         autoApprove: s.auto_approve,
+        categoryId: s.category_id,
+        categoryName: s.category_name,
         cap,
         reviewAfter: mode === 'soft_review' ? threshold : null,
         usedToday: used,
@@ -1292,12 +1299,17 @@ router.delete('/api/admin/whitelist/:id', wrap(requireAdmin, async (req, res) =>
 }));
 
 router.get('/api/admin/work-types', wrap(requireAdmin, async (_req, res) => {
-  const rows = await many(`SELECT * FROM work_types ORDER BY name`);
+  const rows = await many<{ id: string; name: string; category_id: string | null }>(
+    `SELECT wt.*, wc.name AS category_name
+     FROM work_types wt
+     LEFT JOIN work_categories wc ON wc.id = wt.category_id
+     ORDER BY wt.name`
+  );
   res.json({ workTypes: rows });
 }));
 
 router.post('/api/admin/work-types', wrap(requireAdmin, async (req, res) => {
-  const { name, unitLabel, creditPerUnit, dailyCapUnits, capMode, verificationMode, automationKey, autoApprove, bonusWindowStart, bonusWindowEnd, bonusMultiplier } = req.body ?? {};
+  const { name, unitLabel, creditPerUnit, dailyCapUnits, capMode, verificationMode, automationKey, autoApprove, bonusWindowStart, bonusWindowEnd, bonusMultiplier, categoryId } = req.body ?? {};
   if (!name || !unitLabel || !creditPerUnit || !verificationMode) {
     return res.status(400).json({ error: 'name, unitLabel, creditPerUnit, verificationMode required' });
   }
@@ -1347,9 +1359,22 @@ router.post('/api/admin/work-types', wrap(requireAdmin, async (req, res) => {
   }
   const threshold = nextCapMode === 'uncapped' ? null : parsedThreshold;
 
+  // Category assignment (optional): must reference an existing category.
+  let resolvedCategoryId: string | null = null;
+  if (categoryId !== undefined && categoryId !== null && categoryId !== '') {
+    const cat = await one<{ id: string }>(
+      `SELECT id FROM work_categories WHERE id = $1`,
+      [String(categoryId)]
+    );
+    if (!cat) {
+      return res.status(400).json({ error: 'categoryId does not reference an existing work category' });
+    }
+    resolvedCategoryId = cat.id;
+  }
+
   await query(
-    `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units, cap_mode, verification_mode, automation_key, auto_approve, bonus_window_start, bonus_window_end, bonus_multiplier)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    `INSERT INTO work_types (name, unit_label, credit_per_unit, daily_cap_units, cap_mode, verification_mode, automation_key, auto_approve, bonus_window_start, bonus_window_end, bonus_multiplier, category_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
      ON CONFLICT (name) DO UPDATE SET
        unit_label = EXCLUDED.unit_label,
        credit_per_unit = EXCLUDED.credit_per_unit,
@@ -1359,14 +1384,128 @@ router.post('/api/admin/work-types', wrap(requireAdmin, async (req, res) => {
        auto_approve = EXCLUDED.auto_approve,
        bonus_window_start = EXCLUDED.bonus_window_start,
        bonus_window_end = EXCLUDED.bonus_window_end,
-       bonus_multiplier = EXCLUDED.bonus_multiplier`,
-    [name, unitLabel, Number(creditPerUnit), threshold, nextCapMode, verificationMode, automationKey ?? null, autoApprove ?? false, start, end, multiplier]
+       bonus_multiplier = EXCLUDED.bonus_multiplier,
+       category_id = EXCLUDED.category_id`,
+    [name, unitLabel, Number(creditPerUnit), threshold, nextCapMode, verificationMode, automationKey ?? null, autoApprove ?? false, start, end, multiplier, resolvedCategoryId]
   );
   await query(
     `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'WORK_TYPE_UPDATED', $2)`,
     [(req.session as any).user.id, name]
   );
   res.json({ ok: true });
+}));
+
+// ---------- Work categories (admin-managed) ------------------------------
+router.get('/api/admin/work-categories', wrap(requireAdmin, async (_req, res) => {
+  const rows = await many<{ id: string; name: string; sort_order: number; work_type_count: string }>(
+    `SELECT wc.id, wc.name, wc.sort_order,
+            COUNT(wt.id) FILTER (WHERE wt.is_active = true) AS work_type_count
+     FROM work_categories wc
+     LEFT JOIN work_types wt ON wt.category_id = wc.id
+     GROUP BY wc.id, wc.name, wc.sort_order
+     ORDER BY wc.sort_order, wc.name`
+  );
+  res.json({
+    categories: rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      sortOrder: Number(r.sort_order),
+      workTypeCount: Number(r.work_type_count),
+    })),
+  });
+}));
+
+router.post('/api/admin/work-categories', wrap(requireAdmin, async (req, res) => {
+  const { name } = req.body ?? {};
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (!trimmed || trimmed.length > 40) {
+    return res.status(400).json({ error: 'Category name is required (1–40 characters)' });
+  }
+  const existing = await one<{ id: string }>(
+    `SELECT id FROM work_categories WHERE LOWER(name) = LOWER($1)`,
+    [trimmed]
+  );
+  if (existing) {
+    return res.status(409).json({ error: 'A category with that name already exists' });
+  }
+  const maxOrder = await one<{ max: string | null }>(
+    `SELECT COALESCE(MAX(sort_order), 0) AS max FROM work_categories`
+  );
+  const sortOrder = Number(maxOrder?.max ?? 0) + 1;
+  const row = await query<{ id: string }>(
+    `INSERT INTO work_categories (name, sort_order) VALUES ($1, $2) RETURNING id`,
+    [trimmed, sortOrder]
+  );
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'WORK_CATEGORY_CREATED', $2)`,
+    [(req.session as any).user.id, trimmed]
+  );
+  res.json({ ok: true, category: { id: row.rows[0].id, name: trimmed, sortOrder } });
+}));
+
+router.patch('/api/admin/work-categories/:id', wrap(requireAdmin, async (req, res) => {
+  const id = req.params.id as string;
+  const { name, sortOrder } = req.body ?? {};
+  const existing = await one<{ id: string }>(`SELECT id FROM work_categories WHERE id = $1`, [id]);
+  if (!existing) {
+    return res.status(404).json({ error: 'Category not found' });
+  }
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  if (typeof name === 'string' && name.trim()) {
+    const trimmed = name.trim();
+    if (trimmed.length > 40) {
+      return res.status(400).json({ error: 'Category name is too long (max 40 characters)' });
+    }
+    const clash = await one<{ id: string }>(
+      `SELECT id FROM work_categories WHERE LOWER(name) = LOWER($1) AND id <> $2`,
+      [trimmed, id]
+    );
+    if (clash) {
+      return res.status(409).json({ error: 'A category with that name already exists' });
+    }
+    sets.push(`name = $${values.length + 2}`);
+    values.push(trimmed);
+  }
+  if (sortOrder !== undefined && sortOrder !== null) {
+    const n = Number(sortOrder);
+    if (!Number.isFinite(n)) {
+      return res.status(400).json({ error: 'sortOrder must be a number' });
+    }
+    sets.push(`sort_order = $${values.length + 1}`);
+    values.push(n);
+  }
+  if (!sets.length) {
+    return res.status(400).json({ error: 'Nothing to update (provide name or sortOrder)' });
+  }
+  await query(
+    `UPDATE work_categories SET ${sets.join(', ')} WHERE id = $1`,
+    [id, ...values]
+  );
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'WORK_CATEGORY_UPDATED', $2)`,
+    [(req.session as any).user.id, id]
+  );
+  res.json({ ok: true });
+}));
+
+router.delete('/api/admin/work-categories/:id', wrap(requireAdmin, async (req, res) => {
+  const id = req.params.id as string;
+  const existing = await one<{ id: string; name: string }>(`SELECT id, name FROM work_categories WHERE id = $1`, [id]);
+  if (!existing) {
+    return res.status(404).json({ error: 'Category not found' });
+  }
+  // Work types keep existing but fall back to "Other" (category_id ON DELETE SET NULL).
+  const affected = await query<{ count: string }>(
+    `UPDATE work_types SET category_id = NULL WHERE category_id = $1 RETURNING id`,
+    [id]
+  );
+  await query(`DELETE FROM work_categories WHERE id = $1`, [id]);
+  await query(
+    `INSERT INTO audit_logs (actor_id, action, target) VALUES ($1, 'WORK_CATEGORY_DELETED', $2)`,
+    [(req.session as any).user.id, existing.name]
+  );
+  res.json({ ok: true, unassignedWorkTypes: Number(affected.rowCount) });
 }));
 
 router.get('/api/admin/packages', wrap(requireAdmin, async (_req, res) => {

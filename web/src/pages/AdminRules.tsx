@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { getWorkTypes, saveWorkType, getPackagesAdmin, savePackage } from '../api';
+import { getWorkTypes, saveWorkType, getPackagesAdmin, savePackage, getWorkCategories, addWorkCategory, updateWorkCategory, deleteWorkCategory } from '../api';
 
 interface WorkTypeRow {
   id: string;
@@ -14,6 +14,15 @@ interface WorkTypeRow {
   bonus_window_start: string | null;
   bonus_window_end: string | null;
   bonus_multiplier: string | number;
+  category_id: string | null;
+  category_name: string | null;
+}
+
+interface CategoryRow {
+  id: string;
+  name: string;
+  sortOrder: number;
+  workTypeCount: number;
 }
 
 interface BonusDraft {
@@ -31,14 +40,54 @@ interface CapDraft {
 export default function AdminRules() {
   const [workTypes, setWorkTypes] = useState<WorkTypeRow[]>([]);
   const [packages, setPackages] = useState<any[]>([]);
+  const [categories, setCategories] = useState<CategoryRow[]>([]);
   const [message, setMessage] = useState('');
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [renamingCategory, setRenamingCategory] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
   const [drafts, setDrafts] = useState<Record<string, BonusDraft>>({});
   const [capDrafts, setCapDrafts] = useState<Record<string, CapDraft>>({});
+
+  const refreshCategories = () => getWorkCategories().then(r => setCategories(r.categories)).catch(console.error);
 
   useEffect(() => {
     getWorkTypes().then(res => setWorkTypes(res.workTypes)).catch(console.error);
     getPackagesAdmin().then(res => setPackages(res.packages)).catch(console.error);
+    refreshCategories();
   }, []);
+
+  const handleAddCategory = async () => {
+    const name = newCategoryName.trim();
+    if (!name) { setMessage('Enter a category name'); return; }
+    try {
+      await addWorkCategory(name);
+      setMessage('Category added');
+      setNewCategoryName('');
+      refreshCategories();
+    } catch (err: any) { setMessage(err.message); }
+  };
+
+  const handleRenameCategory = async (id: string) => {
+    const name = renameValue.trim();
+    if (!name) { setMessage('Enter a new name'); return; }
+    try {
+      await updateWorkCategory(id, { name });
+      setMessage('Category renamed');
+      setRenamingCategory(null);
+      setRenameValue('');
+      refreshCategories();
+    } catch (err: any) { setMessage(err.message); }
+  };
+
+  const handleDeleteCategory = async (cat: CategoryRow) => {
+    if (!window.confirm(`Delete category "${cat.name}"? ${cat.workTypeCount} work type${cat.workTypeCount === 1 ? '' : 's'} will become Uncategorized.`)) return;
+    try {
+      const res = await deleteWorkCategory(cat.id);
+      setMessage(`Category deleted (${res.unassignedWorkTypes} work type${res.unassignedWorkTypes === 1 ? '' : 's'} now uncategorized)`);
+      refreshCategories();
+      getWorkTypes().then(r => setWorkTypes(r.workTypes)).catch(console.error);
+    } catch (err: any) { setMessage(err.message); }
+  };
 
   const draftFor = (wt: WorkTypeRow): BonusDraft =>
     drafts[wt.id] ?? {
@@ -90,6 +139,7 @@ export default function AdminRules() {
         bonusWindowStart: wt.bonus_window_start,
         bonusWindowEnd: wt.bonus_window_end,
         bonusMultiplier: Number(wt.bonus_multiplier ?? 1),
+        categoryId: wt.category_id,
         ...overrides,
       });
       setMessage('Saved');
@@ -132,6 +182,56 @@ export default function AdminRules() {
     <div className="max-w-3xl mx-auto p-4 space-y-4">
       <h1 className="text-2xl font-bold">Work & Credit Rules</h1>
 
+      {/* Categories */}
+      <div className="card">
+        <h2 className="text-lg font-bold mb-2">Categories</h2>
+        <p className="text-xs text-gray-500 mb-2">
+          Groups work types. The Log work sheet groups manual work by category; uncategorized work types fall under "Other".
+        </p>
+        <div className="space-y-2 mb-3">
+          {categories.map((cat) => (
+            <div key={cat.id} className="bg-gray-50 rounded-lg p-2 flex justify-between items-center">
+              <div className="flex-1">
+                {renamingCategory === cat.id ? (
+                  <div className="flex gap-2 items-center">
+                    <input
+                      type="text"
+                      value={renameValue}
+                      onChange={e => setRenameValue(e.target.value)}
+                      className="border rounded px-2 py-1 text-sm flex-1"
+                      placeholder="New name"
+                    />
+                    <button onClick={() => handleRenameCategory(cat.id)} className="btn btn-primary text-xs px-2 py-1">Save</button>
+                    <button onClick={() => { setRenamingCategory(null); setRenameValue(''); }} className="btn text-xs px-2 py-1">Cancel</button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <p className="text-sm font-medium">{cat.name}</p>
+                    <span className="text-xs text-gray-500">{cat.workTypeCount} work type{cat.workTypeCount === 1 ? '' : 's'}</span>
+                  </div>
+                )}
+              </div>
+              {renamingCategory !== cat.id && (
+                <div className="flex gap-1">
+                  <button onClick={() => { setRenamingCategory(cat.id); setRenameValue(cat.name); }} className="btn text-xs px-2 py-1">Rename</button>
+                  <button onClick={() => handleDeleteCategory(cat)} className="btn btn-danger text-xs px-2 py-1">Delete</button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+        <div className="flex gap-2">
+          <input
+            type="text"
+            value={newCategoryName}
+            onChange={e => setNewCategoryName(e.target.value)}
+            placeholder="New category name"
+            className="flex-1 border rounded-lg px-3 py-2 text-sm"
+          />
+          <button onClick={handleAddCategory} disabled={!newCategoryName.trim()} className="btn btn-primary text-sm px-3 py-2">Add category</button>
+        </div>
+      </div>
+
       {/* Work Types */}
       <div className="card">
         <h2 className="text-lg font-bold mb-2">Work Types</h2>
@@ -162,6 +262,23 @@ export default function AdminRules() {
                       className="rounded"
                     />
                   </div>
+                </div>
+
+                {/* Category assignment */}
+                <div className="mt-2 flex items-center gap-2">
+                  <label htmlFor={`category-${wt.id}`} className="text-[11px] text-gray-500">Category</label>
+                  <select
+                    id={`category-${wt.id}`}
+                    value={wt.category_id ?? ''}
+                    onChange={(e) => saveWt(wt, { categoryId: e.target.value || null })}
+                    className="rounded border text-xs px-2 py-1"
+                  >
+                    <option value="">Uncategorized (shows as "Other")</option>
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>{cat.name}</option>
+                    ))}
+                  </select>
+                  {wt.category_name && <span className="text-xs text-gray-400">currently: {wt.category_name}</span>}
                 </div>
 
                 {/* Cap mode (spec §7.2) */}
