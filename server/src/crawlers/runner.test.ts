@@ -89,6 +89,7 @@ function makeDeps(input: {
   adapters: ProviderAdapter[];
   workTypes?: WorkTypeConfig[];
   onIngest?: (input: IngestInput, inserted: boolean) => void;
+  onSaveWatermark?: (workTypeId: string, accountId: string, watermark: WatermarkState) => void;
   computeCreditsOverride?: RunnerDeps['computeCredits'];
 }): RunnerDeps {
   const workTypes = input.workTypes ?? WORK_TYPES;
@@ -123,6 +124,10 @@ function makeDeps(input: {
       watermarks.set(`${sub.workTypeId}:${sub.accountId}`, sub.nextWatermark);
       input.onIngest?.(sub, true);
       return { inserted: true, submissionId: `sub-${submissions.length}` };
+    },
+    saveWatermark: async (workTypeId, accountId, watermark) => {
+      watermarks.set(`${workTypeId}:${accountId}`, watermark);
+      input.onSaveWatermark?.(workTypeId, accountId, watermark);
     },
     computeCredits:
       input.computeCreditsOverride ??
@@ -333,6 +338,48 @@ describe('Multi-account automation loop', () => {
     assert.match(result.error ?? '', /Account not found or inactive/);
   });
 
+  it('persists watermark-only updates without creating submissions', async () => {
+    const saves: Array<{ workTypeId: string; accountId: string; watermark: WatermarkState }> = [];
+    const ingested: IngestInput[] = [];
+    const resettingAdapter: ProviderAdapter = {
+      provider: 'keybr',
+      label: 'Keybr',
+      supportsWorkType: (key) => key === 'keybr',
+      async checkAccount() {
+        return {
+          items: [],
+          watermarkUpdates: [
+            {
+              workTypeId: 'wt-keybr',
+              watermark: {
+                lastSyncedAt: new Date('2026-12-21T18:00:00Z'),
+                lastCounter: 900,
+                syncedDay: '2026-12-21',
+              },
+            },
+          ],
+        };
+      },
+    };
+    const deps = makeDeps({
+      accounts: [account('acc-1', 'keybr', 'https://keybr/1')],
+      adapters: [resettingAdapter],
+      onIngest: (sub) => ingested.push(sub),
+      onSaveWatermark: (workTypeId, accountId, watermark) =>
+        saves.push({ workTypeId, accountId, watermark }),
+    });
+
+    const result = await runAutoCheck('user-1', 'ACCOUNT_SYNC', deps);
+    assert.strictEqual(result.status, 'SUCCESS');
+    assert.strictEqual(result.creditsAwarded, 0);
+    assert.strictEqual(ingested.length, 0);
+    assert.strictEqual(saves.length, 1);
+    assert.strictEqual(saves[0].workTypeId, 'wt-keybr');
+    assert.strictEqual(saves[0].accountId, 'acc-1');
+    assert.strictEqual(saves[0].watermark.lastCounter, 900);
+    assert.strictEqual(saves[0].watermark.syncedDay, '2026-12-21');
+  });
+
   it('surfaces collected site attributes and per-work detail in the summary', async () => {
     const attrAdapter: ProviderAdapter = {
       provider: 'keybr',
@@ -439,5 +486,16 @@ describe('Ingestion identity keys', () => {
   it('falls back to the consumed watermark for aggregate sources', () => {
     const item: WorkTypeObservation = { workTypeId: 'w', units: 3, evidence: {}, nextWatermark: wm };
     assert.strictEqual(buildIngestionKey('keybr', item), 'watermark:keybr:2026-12-21:300');
+  });
+  it('includes the consumed-from instant for aggregate deltas so a same-day provider reset cannot collide', () => {
+    const item = (consumedFrom: string): WorkTypeObservation => ({
+      workTypeId: 'w',
+      units: 5,
+      evidence: { consumedFrom },
+      nextWatermark: wm,
+    });
+    const first = buildIngestionKey('keybr', item('2026-12-21T18:00:00.000Z'));
+    const second = buildIngestionKey('keybr', item('2026-12-21T20:00:00.000Z'));
+    assert.notStrictEqual(first, second);
   });
 });

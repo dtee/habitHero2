@@ -353,6 +353,7 @@ Daily accounting:
 Time anchoring:
 - "Today", daily limits, review thresholds, streaks and every Calendar range are evaluated in the configured household timezone. The server resolves day boundaries; browsers and the server's own timezone never decide eligibility.
 - Automated provider activity that belongs to a provider day is assigned using household-timezone day boundaries. A sync run that crosses midnight does not move already-ingested activity into the wrong day.
+- Automated credit is earned only for activity on the current household day inside the 07:00–23:00 earning window. Activity between 23:00 and 07:00 (sleep time) earns no credit. Aggregate provider counters (for example Keybr) discard any prior value on the first eligible sync of the day instead of re-awarding it.
 
 Optional backdated logging:
 - Backdating is disabled by default. When the household enables it, a manual Log work form may choose a `workDate` within the configured number of past household days. Future dates and dates outside the window are rejected.

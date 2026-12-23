@@ -10,7 +10,10 @@ import { getSettings } from '../services/settings.js';
 import { providerAdapters } from './registry.js';
 import { runAutoCheck } from './runner.js';
 
-export const ACCOUNT_SYNC_CRON = '0 7-23/2 * * *';
+// Use an explicit hour list: node-cron 3.0.3 mis-parses the range/step form
+// "7-23/2" as even hours (08, 10, ... 22), which put the first sync at 08:00
+// and the last at 22:00 instead of 07:00 and 23:00.
+export const ACCOUNT_SYNC_CRON = '0 7,9,11,13,15,17,19,21,23 * * *';
 export const DEFAULT_ACCOUNT_SYNC_TIMEZONE = 'America/Los_Angeles';
 
 export interface SyncAccountRow {

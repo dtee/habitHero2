@@ -109,6 +109,7 @@ export interface RunnerDeps {
   getWorkTypes(): Promise<WorkTypeConfig[]>;
   getAccounts(userId: string): Promise<RunnerAccountRow[]>;
   getWatermark(workTypeId: string, accountId: string): Promise<WatermarkState | null>;
+  saveWatermark(workTypeId: string, accountId: string, watermark: WatermarkState): Promise<void>;
   ingestSubmission(input: IngestInput): Promise<IngestResult>;
   computeCredits(
     workTypeId: string,
@@ -188,6 +189,12 @@ export function buildIngestionKey(provider: string, item: WorkTypeObservation): 
   for (const field of ['eventId', 'event_id', 'sessionId', 'session_id', 'itemId', 'item_id', 'id']) {
     const value = ev[field];
     if (typeof value === 'string' && value.length > 0) return `event:${value}`;
+  }
+  // Aggregate providers include the watermark they read so a same-day provider
+  // counter reset cannot make two different deltas share the same key.
+  const consumedFrom = ev.consumedFrom;
+  if (typeof consumedFrom === 'string' && consumedFrom.length > 0) {
+    return `watermark:${provider}:${consumedFrom}:${item.nextWatermark.syncedDay}:${item.nextWatermark.lastCounter}`;
   }
   // Aggregate-only provider: a consumed delta is identified by its resulting
   // watermark position for the provider day.
@@ -279,6 +286,7 @@ export async function runAutoCheck(
           },
           workTypes: matchingWorkTypes,
           timezone,
+          now,
           watermarks,
         };
 
@@ -376,6 +384,16 @@ export async function runAutoCheck(
               ...(reviewFlag && status === 'PENDING' ? { note: 'sent to parent review' } : {}),
             },
           });
+        }
+
+        // Watermark-only advances (for example the daily earning-window reset)
+        // are persisted without creating a work submission or ledger entry.
+        const workTypesWithItems = new Set(
+          result.items.filter((item) => item.units > 0).map((item) => item.workTypeId)
+        );
+        for (const update of result.watermarkUpdates ?? []) {
+          if (workTypesWithItems.has(update.workTypeId)) continue;
+          await deps.saveWatermark(update.workTypeId, account.id, update.watermark);
         }
 
         if (result.refreshedSecret) {
@@ -589,6 +607,29 @@ export const defaultRunnerDeps: RunnerDeps = {
       lastCounter: Number(row.last_counter),
       syncedDay: normalizeDateOnly(row.synced_day),
     };
+  },
+  async saveWatermark(
+    workTypeId: string,
+    accountId: string,
+    watermark: WatermarkState
+  ): Promise<void> {
+    await query(
+      `INSERT INTO provider_watermarks
+         (work_type_id, user_account_id, last_synced_at, last_counter, synced_day, updated_at)
+       VALUES ($1, $2, $3, $4, $5, now())
+       ON CONFLICT (work_type_id, user_account_id) DO UPDATE SET
+         last_synced_at = EXCLUDED.last_synced_at,
+         last_counter = EXCLUDED.last_counter,
+         synced_day = EXCLUDED.synced_day,
+         updated_at = now()`,
+      [
+        workTypeId,
+        accountId,
+        watermark.lastSyncedAt,
+        watermark.lastCounter,
+        watermark.syncedDay,
+      ]
+    );
   },
   ingestSubmission: defaultIngestSubmission,
   async computeCredits(

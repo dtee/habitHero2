@@ -4,7 +4,13 @@
  * The runner computes deltas against the watermark (never awards totals).
  */
 import { getBrowser } from '../services/browser.js';
-import { localDateString, normalizeDateOnly } from './util.js';
+import {
+  EARN_WINDOW_START,
+  isEarningSyncTime,
+  localDateString,
+  localTimeString,
+  normalizeDateOnly,
+} from './util.js';
 import type {
   AccountCheckContext,
   AccountCheckResult,
@@ -86,23 +92,69 @@ export class KeybrCrawler {
 
 /**
  * Pure delta calculation for one Keybr account.
- * Baseline resets when the stored watermark is from a previous day.
+ *
+ * Keybr reports one cumulative "Time today" counter whose day boundary is not
+ * the household day (it resets at 00:00 UTC). To keep credit on the household
+ * day and inside the 07:00–23:00 earning window:
+ *  - syncs outside the window award nothing;
+ *  - the first eligible sync of the day discards whatever the counter already
+ *    holds (sleep-time work or yesterday's still-shown counter) and persists
+ *    that value as the baseline;
+ *  - later syncs award only the increase, handling a provider counter restart
+ *    during the day as a fresh baseline at zero.
  */
 export function computeKeybrDelta(
   currentSeconds: number,
   watermark: WatermarkState | null,
   today: string,
-  now: Date
+  now: Date,
+  timezone: string = 'America/Los_Angeles'
 ): {
   deltaMinutes: number;
   baselineSeconds: number;
   nextWatermark: WatermarkState | null;
 } {
-  const baselineSeconds =
-    watermark && normalizeDateOnly(watermark.syncedDay) === today ? watermark.lastCounter : 0;
+  if (!isEarningSyncTime(now, timezone)) {
+    return { deltaMinutes: 0, baselineSeconds: 0, nextWatermark: null };
+  }
+
+  const hasTodayBaseline =
+    watermark !== null &&
+    normalizeDateOnly(watermark.syncedDay) === today &&
+    localDateString(watermark.lastSyncedAt, timezone) === today &&
+    localTimeString(watermark.lastSyncedAt, timezone) >= EARN_WINDOW_START;
+
+  if (!hasTodayBaseline) {
+    return {
+      deltaMinutes: 0,
+      baselineSeconds: currentSeconds,
+      nextWatermark: {
+        lastSyncedAt: now,
+        lastCounter: currentSeconds,
+        syncedDay: today,
+      },
+    };
+  }
+
+  const previous = watermark as WatermarkState;
+  // A provider day reset (00:00 UTC) makes the counter smaller than the
+  // baseline we stored earlier in the same household day.
+  const providerReset = currentSeconds < previous.lastCounter;
+  const baselineSeconds = providerReset ? 0 : previous.lastCounter;
   const deltaSeconds = Math.max(0, currentSeconds - baselineSeconds);
   const deltaMinutes = Math.floor(deltaSeconds / 60);
   if (deltaMinutes <= 0) {
+    if (providerReset) {
+      return {
+        deltaMinutes: 0,
+        baselineSeconds: 0,
+        nextWatermark: {
+          lastSyncedAt: now,
+          lastCounter: 0,
+          syncedDay: today,
+        },
+      };
+    }
     return { deltaMinutes: 0, baselineSeconds, nextWatermark: null };
   }
   return {
@@ -130,15 +182,22 @@ export const keybrAdapter: ProviderAdapter = {
     const crawler = new KeybrCrawler(context.account.identifier);
     const stats = await crawler.getTodayStats();
     const currentSeconds = stats.seconds;
-    const now = new Date();
+    const now = context.now ?? new Date();
     const today = localDateString(now, context.timezone);
     const watermark = context.watermarks.get(workType.id) ?? null;
-    const delta = computeKeybrDelta(currentSeconds, watermark, today, now);
+    const delta = computeKeybrDelta(currentSeconds, watermark, today, now, context.timezone);
     const accountAttributes: Record<string, string | number> = {
       'time today': formatDuration(currentSeconds),
       lessons: stats.lessons ?? 'unknown',
     };
     if (!delta.nextWatermark) return { items: [], attributes: accountAttributes };
+    if (delta.deltaMinutes <= 0) {
+      return {
+        items: [],
+        attributes: accountAttributes,
+        watermarkUpdates: [{ workTypeId: workType.id, watermark: delta.nextWatermark }],
+      };
+    }
 
     return {
       attributes: accountAttributes,
@@ -152,6 +211,9 @@ export const keybrAdapter: ProviderAdapter = {
             keybrLessons: stats.lessons,
             baselineSeconds: delta.baselineSeconds,
             deltaMinutes: delta.deltaMinutes,
+            consumedFrom: watermark
+              ? new Date(watermark.lastSyncedAt).toISOString()
+              : null,
           },
           nextWatermark: delta.nextWatermark,
           attributes: {

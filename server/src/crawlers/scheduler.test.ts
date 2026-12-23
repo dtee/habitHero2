@@ -69,7 +69,10 @@ describe('Scheduled account sync', () => {
     assert.deepStrictEqual(summary, { attempted: 2, ok: 1, failed: 1, skipped: 0 });
   });
 
-  it('uses a cron expression covering 7:00 through 23:00 every 2 hours', () => {
-    assert.strictEqual(ACCOUNT_SYNC_CRON, '0 7-23/2 * * *');
+  it('uses a cron expression that fires at 07:00, 09:00 ... 23:00', () => {
+    assert.strictEqual(ACCOUNT_SYNC_CRON, '0 7,9,11,13,15,17,19,21,23 * * *');
+    const [minute, hours] = ACCOUNT_SYNC_CRON.split(' ');
+    assert.strictEqual(minute, '0');
+    assert.deepStrictEqual(hours.split(',').map(Number), [7, 9, 11, 13, 15, 17, 19, 21, 23]);
   });
 });

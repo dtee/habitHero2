@@ -31,6 +31,8 @@ export interface AccountCheckContext {
   workTypes: WorkTypeConfig[];
   timezone: string;
   watermarks: Map<string, WatermarkState | null>;
+  /** Time this sync run started, used for household-day and earning-window checks. */
+  now: Date;
 }
 
 export interface WorkTypeObservation {
@@ -42,12 +44,20 @@ export interface WorkTypeObservation {
   attributes?: Record<string, string | number>;
 }
 
+/** A watermark-only advance that awards no work (for example the daily sleep-window reset). */
+export interface WatermarkUpdate {
+  workTypeId: string;
+  watermark: WatermarkState;
+}
+
 export interface AccountCheckResult {
   items: WorkTypeObservation[];
   /** Site attributes collected for the account today, shown even with no new work. */
   attributes?: Record<string, string | number>;
   /** Updated secret (for example refreshed Khan cookies), if it changed. */
   refreshedSecret?: string;
+  /** Watermarks to persist without creating a work item. */
+  watermarkUpdates?: WatermarkUpdate[];
 }
 
 export interface ProviderAdapter {

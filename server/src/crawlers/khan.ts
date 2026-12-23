@@ -8,7 +8,7 @@
  */
 import { getBrowser } from '../services/browser.js';
 import { parseKhanCookies } from '../services/userAccounts.js';
-import { localDateString } from './util.js';
+import { isEarningActivityTime, localDateString } from './util.js';
 import type {
   AccountCheckContext,
   AccountCheckResult,
@@ -193,6 +193,7 @@ export function selectNewKhanSessions(
     const ts = new Date(session.timestamp);
     if (Number.isNaN(ts.getTime())) return false;
     if (localDateString(ts, timezone) !== today) return false;
+    if (!isEarningActivityTime(ts, timezone)) return false;
     if (after !== null && ts.getTime() <= after) return false;
     return true;
   });
@@ -245,7 +246,7 @@ export const khanAcademyAdapter: ProviderAdapter = {
       throw new Error(`Khan Academy check failed for ${accountLabel}: ${message}`);
     }
 
-    const now = new Date();
+    const now = context.now ?? new Date();
     const today = localDateString(now, context.timezone);
 
     // Deduplicate intercepted sessions by id (pagination can repeat entries).
