@@ -37,7 +37,8 @@ export default function AdminOverview() {
   const [reviewBusy, setReviewBusy] = useState(false);
 
   const anyGroupForce =
-    network?.enforcement?.devices?.some((d: any) => d.kind === 'force_group') ?? false;
+    (network?.groups ?? []).some((g: any) => g.forceBlackout) ||
+    (network?.enforcement?.devices?.some((d: any) => d.kind === 'force_group') ?? false);
 
   const refreshNetwork = async () => {
     try {
@@ -180,7 +181,11 @@ export default function AdminOverview() {
       await forceBlackout(nextEnabled);
       const res = await getNetworkStatus();
       setNetwork(res);
-      setMessage(nextEnabled ? 'Force blackout ON — all groups blocked.' : 'Group force blackout cleared.');
+      setMessage(
+        nextEnabled
+          ? 'Force blackout ON — all groups blocked unless a credit pass is active.'
+          : 'Group force blackout cleared.'
+      );
     } catch (err: any) { setMessage(err.message); }
     finally { setForceBusy(false); }
   };
@@ -258,7 +263,7 @@ export default function AdminOverview() {
                 {u.name}
                 {u.forceBlackout && (
                   <span className="ml-2 text-xs bg-red-100 text-red-800 px-2 py-0.5 rounded">
-                    All devices blocked
+                    Force-block on
                   </span>
                 )}
               </div>
@@ -294,7 +299,9 @@ export default function AdminOverview() {
                         ? 'Force blackout'
                         : 'Blocked'
                       : d.state === 'pass'
-                        ? 'Unlocked (pass)'
+                        ? d.forceBlockOverridden
+                          ? 'Unlocked (pass overrides block)'
+                          : 'Unlocked (pass)'
                         : d.state === 'bypass'
                           ? 'Unlocked (bypass)'
                           : 'Unlocked';

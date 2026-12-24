@@ -55,19 +55,41 @@ describe('Effective device access precedence', () => {
     assert.strictEqual(evaluateDeviceAccess({ ...noAccess, hasGroupBypass: true }).blocked, false);
   });
 
-  it('lets device, user, and group force-block win over every unlock', () => {
-    const allUnlocked = {
+  it('lets an active redemption override every force-block level', () => {
+    for (const key of ['deviceForceBlackout', 'userForceBlackout', 'groupForceBlackout'] as const) {
+      const d = evaluateDeviceAccess({ ...noAccess, [key]: true, hasActiveRedemption: true });
+      assert.strictEqual(d.blocked, false);
+      assert.strictEqual(d.kind, 'redemption');
+      assert.strictEqual(d.forceBlocked, false);
+      assert.strictEqual(d.forceBlockOverridden, true);
+    }
+  });
+
+  it('lets device, user, and group force-block win over bypasses when no redemption is active', () => {
+    const allBypasses = {
       ...noAccess,
-      hasActiveRedemption: true,
       hasDeviceBypass: true,
       hasUserBypass: true,
       hasGroupBypass: true,
     };
     for (const key of ['deviceForceBlackout', 'userForceBlackout', 'groupForceBlackout'] as const) {
-      const d = evaluateDeviceAccess({ ...allUnlocked, [key]: true });
+      const d = evaluateDeviceAccess({ ...allBypasses, [key]: true });
       assert.strictEqual(d.blocked, true);
       assert.strictEqual(d.forceBlocked, true);
+      assert.strictEqual(d.forceBlockOverridden, false);
     }
+  });
+
+  it('reports an active redemption as the unlock source when it overrides a force-block', () => {
+    const d = evaluateDeviceAccess({
+      ...noAccess,
+      userForceBlackout: true,
+      hasActiveRedemption: true,
+      hasUserBypass: true,
+    });
+    assert.strictEqual(d.blocked, false);
+    assert.strictEqual(d.kind, 'redemption');
+    assert.strictEqual(d.forceBlockOverridden, true);
   });
 
   it('prefers the narrowest applicable force-block label', () => {

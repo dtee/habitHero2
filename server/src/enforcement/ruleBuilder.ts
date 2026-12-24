@@ -8,11 +8,16 @@
  * Desired state per eligible device:
  *   - Whitelist: every enabled whitelist_domains row of the device's group →
  *     @@||domain^$client=<client_name>
- *   - Block-all: ||*$client=<client_name> iff the device is force-blocked or has
- *     no active redemption / device bypass / user bypass / group bypass.
+ *   - Block-all: ||*$client=<client_name> iff there is no active redemption for
+ *     the owner and the device is force-blocked or has no active bypass.
  *
- * Force-block precedence:
- *   device.force_blackout OR owner.force_blackout OR group.force_blackout -> blocked.
+ * Precedence:
+ *   - An active redemption for the device's owner overrides every force-block:
+ *     the device is unlocked while the pass is active.
+ *   - Otherwise device.force_blackout OR owner.force_blackout OR
+ *     group.force_blackout -> blocked (force-block still wins over bypasses).
+ *   - Otherwise an active device/user/group bypass -> unlocked.
+ *   - Otherwise blocked.
  */
 import { many, one } from '../db/pool.js';
 import { classifyIp, normalizeIp, normalizeMac } from '../services/deviceIdentity.js';
@@ -26,8 +31,10 @@ export interface DeviceRuleState {
   ownerUserId: string | null;
   eligible: boolean;
   blocked: boolean;
-  /** True when blocked despite an active pass/bypass (force-block wins). */
+  /** True when blocked despite an active bypass (force-block wins). */
   forceBlocked: boolean;
+  /** True when an active redemption overrides a force-block. */
+  forceBlockOverridden: boolean;
   kind:
     | 'force_device'
     | 'force_user'
@@ -61,6 +68,7 @@ export interface DeviceAccessInput {
 export interface DeviceAccessDecision {
   blocked: boolean;
   forceBlocked: boolean;
+  forceBlockOverridden: boolean;
   kind:
     | 'force_device'
     | 'force_user'
@@ -91,28 +99,47 @@ export function rulesBlockClient(rules: string[], clientName: string): boolean {
  * precedence rules can be unit tested without a database.
  */
 export function evaluateDeviceAccess(input: DeviceAccessInput): DeviceAccessDecision {
-  if (input.deviceForceBlackout) {
-    return { blocked: true, forceBlocked: true, kind: 'force_device', reason: 'Device force-block active' };
+  const forceKind = input.deviceForceBlackout
+    ? 'force_device'
+    : input.userForceBlackout
+      ? 'force_user'
+      : input.groupForceBlackout
+        ? 'force_group'
+        : null;
+
+  // An active redemption paid with credits overrides every force-block level.
+  // The force-block flags are left set, so the block returns when the pass ends.
+  if (forceKind && input.hasActiveRedemption) {
+    return {
+      blocked: false,
+      forceBlocked: false,
+      forceBlockOverridden: true,
+      kind: 'redemption',
+      reason: 'Active redemption (pass) overrides force-block',
+    };
   }
-  if (input.userForceBlackout) {
-    return { blocked: true, forceBlocked: true, kind: 'force_user', reason: 'User force-block active (all devices)' };
+  if (forceKind === 'force_device') {
+    return { blocked: true, forceBlocked: true, forceBlockOverridden: false, kind: 'force_device', reason: 'Device force-block active' };
   }
-  if (input.groupForceBlackout) {
-    return { blocked: true, forceBlocked: true, kind: 'force_group', reason: 'Group force-blackout override active' };
+  if (forceKind === 'force_user') {
+    return { blocked: true, forceBlocked: true, forceBlockOverridden: false, kind: 'force_user', reason: 'User force-block active (all devices)' };
+  }
+  if (forceKind === 'force_group') {
+    return { blocked: true, forceBlocked: true, forceBlockOverridden: false, kind: 'force_group', reason: 'Group force-blackout override active' };
   }
   if (input.hasDeviceBypass) {
-    return { blocked: false, forceBlocked: false, kind: 'device_bypass', reason: 'Device bypass active' };
+    return { blocked: false, forceBlocked: false, forceBlockOverridden: false, kind: 'device_bypass', reason: 'Device bypass active' };
   }
   if (input.hasUserBypass) {
-    return { blocked: false, forceBlocked: false, kind: 'user_bypass', reason: 'User bypass active (all devices)' };
+    return { blocked: false, forceBlocked: false, forceBlockOverridden: false, kind: 'user_bypass', reason: 'User bypass active (all devices)' };
   }
   if (input.hasGroupBypass) {
-    return { blocked: false, forceBlocked: false, kind: 'group_bypass', reason: 'Group bypass active' };
+    return { blocked: false, forceBlocked: false, forceBlockOverridden: false, kind: 'group_bypass', reason: 'Group bypass active' };
   }
   if (input.hasActiveRedemption) {
-    return { blocked: false, forceBlocked: false, kind: 'redemption', reason: 'Active redemption (pass)' };
+    return { blocked: false, forceBlocked: false, forceBlockOverridden: false, kind: 'redemption', reason: 'Active redemption (pass)' };
   }
-  return { blocked: true, forceBlocked: false, kind: 'blocked', reason: 'No active pass or bypass — blocked' };
+  return { blocked: true, forceBlocked: false, forceBlockOverridden: false, kind: 'blocked', reason: 'No active pass or bypass — blocked' };
 }
 
 interface DeviceRow {
@@ -219,6 +246,7 @@ export async function buildDesiredRules(): Promise<DesiredRules> {
       eligible,
       blocked: decision.blocked,
       forceBlocked: decision.forceBlocked,
+      forceBlockOverridden: decision.forceBlockOverridden,
       kind: eligible ? decision.kind : 'unconfigured',
       reason: eligible ? decision.reason : 'No internal IP or MAC — no AdGuard client',
     };

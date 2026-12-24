@@ -180,8 +180,10 @@ See `specs/device-management.md` for the full contract. Summary:
   client IP/MAC) and can backfill a missing device MAC from the legacy client.
 - Admins can configure a device IP manually, block/unblock one device, block all
   devices of a user, or unblock all devices of a user. Force-block at device,
-  user, or group level wins over passes and bypasses; an active redemption
-  unlocks all of the redeeming user's active devices that are not force-blocked.
+  user, or group level wins over manual bypasses and forever-unblock markers; an
+  active credit redemption overrides the force-block and unlocks all of the
+  redeeming user's active devices until the pass ends (the force-block flag
+  stays set and applies again after the pass expires).
   A "forever" unblock writes a cross-instance marker into AdGuard's user rules
   (`! hh:forever-unblock <client> <timestamp>`) so the device is not auto-reblocked
   by another instance; a UI Block (force-blackout) still wins and removes it.

@@ -243,17 +243,21 @@ The redemption's `group_id` remains for history/calendar; the rule builder uses
 
 For each eligible device, compute state in this order:
 
-1. **Force-blocked** if `devices.force_blackout`, owner `users.force_blackout`, or
-   its group `device_groups.force_blackout` is true.
-2. Otherwise **unlocked** if any of:
-   - an active redemption for the owner (`status = 'ACTIVE'` and `ends_at > now()`);
+1. **Unlocked by an active redemption** if the owner has an active redemption
+   (`status = 'ACTIVE'` and `ends_at > now()`). This overrides any force-block at
+   device, user, or group level. The force-block flags stay set, so the block
+   applies again when the redemption ends.
+2. Otherwise **force-blocked** if `devices.force_blackout`, owner
+   `users.force_blackout`, or its group `device_groups.force_blackout` is true.
+3. Otherwise **unlocked** if any of:
    - an active bypass targeting the device;
    - an active bypass targeting the owner user;
    - an active bypass targeting the device's group.
    An active bypass has `status = 'ACTIVE'` and (`ends_at IS NULL` or `ends_at > now()`).
-3. Otherwise **blocked**.
+4. Otherwise **blocked**.
 
-Force-block always wins over passes and bypasses. Creating a bypass clears the
+Force-block wins over manual bypasses and forever-unblock markers; an active
+credit redemption overrides it until the pass ends. Creating a bypass clears the
 force-block on that same target only (device bypass clears `devices.force_blackout`;
 user bypass clears `users.force_blackout`; group bypass clears
 `device_groups.force_blackout`). An individually force-blocked device stays
@@ -454,11 +458,13 @@ All routes remain admin-only except `/api/me`.
   rewrites user rules to `$client=<client-name>` allow/block rules with no ctag
   rules.
 - Blocking a device adds only that device's catch-all rule; unblocking removes it.
-- Blocking a user force-blocks all of their devices regardless of passes/bypasses;
-  unblocking all clears the user block and creates a user bypass, while
-  individually force-blocked devices remain blocked.
-- An active redemption unlocks all of the redeeming user's active devices that are
-  not force-blocked.
+- Blocking a user force-blocks all of their devices regardless of bypasses; an
+  active credit redemption still unlocks them until the pass ends. Unblocking
+  all clears the user block and creates a user bypass, while individually
+  force-blocked devices remain blocked.
+- An active redemption unlocks all of the redeeming user's active devices even
+  when a device, user, or group force-block is set; the force-block resumes when
+  the pass ends.
 - Check reports AdGuard client/rule drift and OPNsense MAC status without mutating
   anything; sync repairs managed clients/rules, adopts overlapping legacy
   clients, and leaves unrelated manual clients untouched.

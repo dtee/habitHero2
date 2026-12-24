@@ -1181,11 +1181,13 @@ router.post('/api/admin/bypass', wrap(requireAdmin, async (req, res) => {
 }));
 
 // ---------- Admin: force blackout (kill-switch, spec.md §3.B.1) ----------
-// Overrides passes AND bypasses: pushes the catch-all block rule(s) regardless
-// of active redemptions. Targets all groups (legacy), one group, one user
-// (all their devices), or one device. Turning blackout ON also removes any
-// forever-unblock marker for the targeted clients, so the UI-driven block wins
-// over the marker (see enforcement/foreverMarkers.ts).
+// Overrides manual bypasses and forever-unblock markers. An active credit
+// redemption by a device's owner still unlocks that device while the pass is
+// active (the force-block resumes when the pass ends). Targets all groups
+// (legacy), one group, one user (all their devices), or one device. Turning
+// blackout ON also removes any forever-unblock marker for the targeted
+// clients, so the UI-driven block wins over the marker (see
+// enforcement/foreverMarkers.ts).
 router.post('/api/admin/force-blackout', wrap(requireAdmin, async (req, res) => {
   const admin = (req.session as any).user;
   const { groupId, userId, deviceId, enabled } = req.body ?? {};
@@ -1860,6 +1862,9 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
     force_blackout: boolean;
   }>(`SELECT id, display_name, username, force_blackout FROM users ORDER BY display_name`);
   const userById = new Map(users.map((u) => [u.id, u]));
+  const groups = await many<{ id: string; name: string; force_blackout: boolean }>(
+    `SELECT id, name, force_blackout FROM device_groups ORDER BY name`
+  );
 
   const redemptionByUser = new Map<string, any>();
   for (const r of activeRedemptions as any[]) {
@@ -1899,6 +1904,9 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
       detail = r
         ? `${r.package_name} until ${new Date(r.ends_at).toLocaleTimeString()}`
         : 'Active redemption (pass)';
+      if (d.forceBlockOverridden) {
+        detail = `${detail} — overrides force-block (block returns when pass ends)`;
+      }
     } else if (d.kind === 'unconfigured') {
       detail = 'No internal IP or MAC — no AdGuard client';
     }
@@ -1978,6 +1986,7 @@ router.get('/api/admin/network-status', wrap(requireAdmin, async (_req, res) => 
     opnsenseOk,
     activeRedemptions,
     activeBypasses,
+    groups: groups.map((g) => ({ id: g.id, name: g.name, forceBlackout: g.force_blackout })),
     deviceSync: getDeviceSyncStatus(),
     enforcement: {
       anyBlocked,
