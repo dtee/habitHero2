@@ -113,3 +113,17 @@ plainly instead of calling it deployed.
 Say what actually ran and what actually passed. A push that failed, a test that
 failed, or a rollout that did not converge is reported as a failure with its
 real output — never as success.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as GitHub issues in `dtee/habitHero2`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage roles using the default label strings. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
